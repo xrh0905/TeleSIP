@@ -1,0 +1,106 @@
+name: Android CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'From main only. Enter a v* tag to publish this commit, or leave blank for CI only.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: Test and package Android
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK, CMake and NDK
+        run: ./ci/android-sdk.ps1
+      - name: Cache verified source archives
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/native/cache/*.tar.gz
+            build/native/cache/*.tar.xz
+            build/native/cache/*.tar.zst
+          key: native-archives-${{ runner.os }}-${{ hashFiles('native/sources.json') }}
+      - name: Run JVM tests, lint, native builds and APK checks
+        run: ./package.ps1 -Sdk $env:ANDROID_HOME -TestApk
+      - name: Archive checked APKs and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TeleSIP-${{ github.sha }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          path: |
+            dist/TeleSIP-debug.apk
+            dist/TeleSIP-test.apk
+            dist/TeleSIP-release-unsigned.apk
+            dist/SHA256SUMS
+
+  release:
+    name: Publish a checked APK
+    needs: build
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    environment: release
+    concurrency:
+      group: release-${{ inputs.release_tag || github.ref_name }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install APK validation tools
+        run: ./ci/android-sdk.ps1 -VerifyOnly
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: TeleSIP-${{ github.sha }}
+          path: dist
+          digest-mismatch: error
+      - name: Prepare the installable APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./ci/prepare-release.ps1
+      - name: Verify the final package
+        run: |
+          $asset = Get-ChildItem -LiteralPath release -Filter '*.apk' -File
+          ./native/verify-apk.ps1 -Sdk $env:ANDROID_HOME -Apk $asset.FullName
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./ci/publish-release.ps1

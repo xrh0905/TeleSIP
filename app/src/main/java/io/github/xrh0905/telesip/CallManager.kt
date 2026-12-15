@@ -1,0 +1,362 @@
+package io.github.xrh0905.telesip
+
+import android.content.Intent
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.SystemClock
+import android.telecom.CallEndpoint
+import android.telecom.Connection
+import android.telecom.DisconnectCause
+import android.telecom.PhoneAccountHandle
+import androidx.core.net.toUri
+import io.github.xrh0905.telesip.core.*
+import io.github.xrh0905.telesip.engine.SipEvent
+import io.github.xrh0905.telesip.engine.SipCommand
+import io.github.xrh0905.telesip.engine.Signal
+import io.github.xrh0905.telesip.telecom.*
+import java.util.UUID
+
+class CallManager internal constructor(private val owner: PhoneController) : TelecomDelegate, Scheduler {
+    private val app get() = owner.app
+    private val state get() = owner.current
+    private val live = mutableMapOf<String, ManagedCall>()
+    private var focus = false
+    private val releases = mutableMapOf<String, () -> Unit>()
+    internal val hasMedia get() = live.values.any { it.media && !it.session.terminal }
+    internal fun details(request: Boolean): List<CallDetail> =
+        live.values.filter { it.media && !it.session.terminal }.map { it.detail(request) }
+    internal fun connection(id: String): SipConnection? = live[id]?.connection
+    internal val needsRegistration get() = live.values.any {
+        !it.session.incoming && !it.session.terminal &&
+            (it.session.phase == CallPhase.REQUESTED || it.onDemand)
+    }
+    override fun now() = SystemClock.elapsedRealtime()
+
+    override fun schedule(delayMs: Long, action: () -> Unit): () -> Unit {
+        val task = Runnable(action)
+        owner.handler.postDelayed(task, delayMs)
+        return { owner.handler.removeCallbacks(task) }
+    }
+
+    private fun update() {
+        owner.current = state.copy(calls = live.size)
+        owner.reconcile()
+    }
+
+    internal fun place(target: DialTarget) {
+        val account = state.account ?: return
+        val id = UUID.randomUUID().toString()
+        val destination = target.address(account)
+        // Telecom supports the sip scheme. Keep SIPS transport protection in the actual INVITE.
+        val address = ("sip:" + destination.substringAfter(':')).toUri()
+        val display = if (target.isSip) address else Uri.fromParts("tel", target.main, null)
+        val call = ManagedCall(id, false, address, display, destination, target.postDial)
+        live[id] = call
+        update()
+        try {
+            checkNotNull(owner.line).place(id, address)
+        } catch (_: RuntimeException) {
+            call.finish(DisconnectCause.ERROR)
+            owner.show(R.string.runtime_call)
+        }
+    }
+
+    private fun incoming(event: SipEvent) {
+        if (event.id in live) return
+        if (!owner.accepting || live.size >= 2 || !state.running || !state.standby) {
+            owner.send(SipCommand.Reject(event.id))
+            return
+        }
+        val remote = event.value.substringAfter('<').substringBefore('>').take(1024)
+        val number = Uri.decode(remote.substringAfter(':').substringBefore('@').substringBefore(';'))
+        val display = if (number.matches(Regex("[+]?[0-9*#]{1,64}"))) Uri.fromParts("tel", number, null)
+            else Uri.fromParts("sip", remote.substringAfter(':').substringBefore(';').substringBefore('?')
+                .filter { it.code in 33..126 }.ifBlank { "anonymous" }, null)
+        val call = ManagedCall(event.id, true, display, display, "", "")
+        live[event.id] = call
+        update()
+        try {
+            checkNotNull(owner.line).incoming(event.id, display)
+        } catch (_: RuntimeException) {
+            call.end(DisconnectCause.ERROR)
+        }
+    }
+
+    override fun create(handle: PhoneAccountHandle?, id: String?, incoming: Boolean, address: Uri?): Connection? {
+        owner.diagnostics?.let { diagnostic ->
+            val expected = live[id]?.address
+            val checks = listOf(handle == owner.line?.handle, id != null, expected != null,
+                expected == address, expected?.schemeSpecificPart == address?.schemeSpecificPart, owner.accepting)
+            diagnostic("telecomCreate", "", checks.fold(0) { bits, ok -> bits * 2 + if (ok) 1 else 0 }, "")
+        }
+        if (handle == null || handle != owner.line?.handle) return null
+        val call = when {
+            id != null -> live[id] ?: return null
+            incoming -> return null
+            // A normal system-dialer call on this explicitly selected PhoneAccount.
+            else -> {
+                if (address == null || !owner.accepting || live.size >= 2) return null
+                val candidate = when (address.scheme) {
+                    "tel" -> address.schemeSpecificPart
+                    "sip" -> address.toString()
+                    else -> return null
+                }
+                val target = runCatching { parseDial(candidate) }.getOrNull() ?: return null
+                if (target.postDial.isNotEmpty() || !owner.safeDestination(target)) return null
+                if (live.values.any { it.session.phase == CallPhase.REQUESTED &&
+                        it.address.scheme == address.scheme &&
+                        it.address.schemeSpecificPart == address.schemeSpecificPart }) return null
+                val externalId = UUID.randomUUID().toString()
+                ManagedCall(externalId, false, address, address, target.address(state.account ?: return null), "")
+                    .also { live[externalId] = it; update() }
+            }
+        }
+        if (call.session.incoming != incoming || call.session.phase != CallPhase.REQUESTED) return null
+        // Telecom can re-encode reserved characters while passing a URI across processes.
+        if (!incoming && (call.address.scheme != address?.scheme ||
+                call.address.schemeSpecificPart != address?.schemeSpecificPart || !owner.accepting)) {
+            call.finish(DisconnectCause.ERROR)
+            return null
+        }
+        return call.attach()
+    }
+
+    override fun failed(id: String?, incoming: Boolean) {
+        val call = live[id] ?: return
+        if (call.session.incoming == incoming && call.session.phase == CallPhase.REQUESTED)
+            call.end(DisconnectCause.ERROR)
+    }
+
+    override fun focus(granted: Boolean, released: (() -> Unit)?) {
+        owner.diagnostics?.invoke("focus", "", if (granted) 1 else 0, "")
+        focus = granted
+        live.values.forEach { it.session.focus(granted); if (!granted) it.silence() }
+        val ticket = if (released == null) "" else UUID.randomUUID().toString()
+        if ((live.isEmpty() && state.registration != RegistrationState.REGISTERED) ||
+            !owner.send(SipCommand.Focus(granted, ticket))) {
+            released?.invoke()
+        } else if (released != null) {
+            // Acknowledge after the SIP event thread actually released the audio devices.
+            val cancel = schedule(3000) { releases.remove(ticket)?.invoke() }
+            releases[ticket] = { cancel(); released() }
+        }
+    }
+
+    internal fun confirm(id: String, proceed: Boolean) { live[id]?.confirm(proceed) }
+    internal fun mediaDenied() {
+        owner.show(R.string.runtime_microphone)
+        live.values.filter { it.media }.forEach { it.end(DisconnectCause.ERROR) }
+    }
+    internal fun engineLost() { live.values.toList().forEach { it.finish(DisconnectCause.ERROR) } }
+
+    internal fun event(event: SipEvent) {
+        when (event.signal) {
+            Signal.INCOMING -> incoming(event)
+            Signal.FOCUS_RELEASED -> releases.remove(event.id)?.invoke()
+            else -> live[event.id]?.event(event)
+        }
+    }
+
+    private inner class ManagedCall(
+        val id: String, incoming: Boolean, val address: Uri, private val display: Uri,
+        private val destination: String, suffix: String
+    ) : CallControls, DialOutput {
+        val session = CallSession(id, incoming, PostDial(suffix, this@CallManager, this))
+        val onDemand = !state.running
+        var connection: SipConnection? = null
+            private set
+        private var timeout: (() -> Unit)? = null
+        private var holdTimeout: (() -> Unit)? = null
+        private var tone: ToneGenerator? = null
+        private var nextDisconnect: Int? = null
+        private var sipStarted = incoming
+        private var muted = false
+        private var quality: VoiceQuality? = null
+        var media = false
+            private set
+
+        init { limit(15_000) }
+
+        fun detail(request: Boolean): CallDetail {
+            if (request && session.phase == CallPhase.ACTIVE) owner.send(SipCommand.Quality(id))
+            return CallDetail(session.phase, session.localHold, session.remoteHold, quality)
+        }
+
+        private fun limit(ms: Long) {
+            timeout?.invoke()
+            timeout = schedule(ms) {
+                if (session.terminal) finish(nextDisconnect ?: DisconnectCause.ERROR)
+                else {
+                    if (!session.incoming) owner.show(R.string.runtime_timeout)
+                    end(if (session.incoming) DisconnectCause.MISSED else DisconnectCause.ERROR)
+                }
+            }
+        }
+
+        fun attach(): Connection? {
+            if (!session.attach()) return null
+            val c = SipConnection(this, session.incoming, display)
+            connection = c
+            session.focus(focus)
+            limit(120_000)
+            if (!session.incoming) {
+                if (!startMedia() || !owner.send(SipCommand.Dial(id, destination))) {
+                    owner.diagnostics?.invoke("dialFailed", id, if (media) 1 else 0, "")
+                    finish(DisconnectCause.ERROR)
+                    return null
+                }
+                sipStarted = true
+                owner.diagnostics?.invoke("dialSent", id, 0, "")
+            }
+            return c
+        }
+
+        private fun startMedia(): Boolean {
+            if (session.terminal) return false
+            return try {
+                if (!hasMedia) app.startForegroundService(Intent(app, MediaService::class.java))
+                media = true
+                true
+            } catch (_: RuntimeException) {
+                owner.show(R.string.runtime_microphone)
+                false
+            }
+        }
+
+        override fun answer() {
+            if (!session.answer()) return
+            limit(30_000)
+            if (!startMedia() || !owner.send(SipCommand.Answer(id))) end(DisconnectCause.ERROR)
+        }
+
+        override fun end(cause: Int) {
+            val reject = session.incoming && session.phase in setOf(CallPhase.REQUESTED, CallPhase.RINGING)
+            if (!session.terminate()) return
+            nextDisconnect = cause
+            silence()
+            holdTimeout?.invoke()
+            if (!sipStarted || !(if (reject) owner.send(SipCommand.Reject(id)) else owner.send(SipCommand.Hangup(id)))) {
+                finish(cause)
+            } else limit(5_000)
+        }
+
+        fun finish(cause: Int, code: Int = 0) {
+            if (!session.close()) return
+            live.remove(id)
+            timeout?.invoke()
+            holdTimeout?.invoke()
+            tone?.release()
+            tone = null
+            connection?.finish(cause, if (code >= 300) app.getString(R.string.runtime_sip, code) else null)
+            connection = null
+            update()
+        }
+
+        override fun hold(held: Boolean) {
+            session.requestHold(held)?.let(::sendHold)
+        }
+
+        private fun sendHold(held: Boolean) {
+            if (held) silence()
+            if (!owner.send(SipCommand.Hold(id, held))) holdFailed()
+            else holdTimeout = schedule(32_000) {
+                // An unconfirmed re-INVITE cannot safely be treated as an active line.
+                owner.show(R.string.runtime_hold)
+                end(DisconnectCause.ERROR)
+            }
+        }
+
+        private fun holdFailed() {
+            holdTimeout?.invoke()
+            session.holdResult(null)
+            owner.show(R.string.runtime_hold)
+        }
+
+        override fun mute(muted: Boolean) {
+            this.muted = muted
+            if (!session.terminal && sipStarted) owner.send(SipCommand.Mute(id, muted))
+        }
+
+        override fun endpoint(endpoint: CallEndpoint) {
+            // Android selects the device for USAGE_VOICE_COMMUNICATION. Never force the speaker.
+            silence()
+        }
+
+        override fun confirm(proceed: Boolean) = session.tones.confirm(proceed)
+        override fun next(key: Char) { connection?.setNextPostDialChar(key) }
+        override fun waiting(remaining: String?) {
+            val entries = state.waiting.toMutableMap()
+            if (remaining == null) entries.remove(id) else {
+                entries[id] = display.schemeSpecificPart
+                connection?.setPostDialWait(remaining)
+            }
+            owner.current = state.copy(waiting = entries)
+        }
+
+        override fun keyPressed(key: Char?) {
+            if (key == null) session.tones.stopManual() else session.tones.manual(key)
+        }
+
+        override fun digit(key: Char?) {
+            if (!owner.send(SipCommand.Digit(id, key))) {
+                owner.handler.post { session.tones.cancelAuto(); owner.show(R.string.runtime_tones) }
+            }
+        }
+
+        fun silence() { tone?.stopTone() }
+
+        private fun remoteTone(key: Char?) {
+            silence()
+            if (!session.canSend || state.account?.playRemoteTones != true || key == null) return
+            val index = "0123456789*#ABCD".indexOf(key)
+            if (index == -1) return
+            runCatching {
+                val player = tone ?: ToneGenerator(AudioManager.STREAM_VOICE_CALL, 50).also { tone = it }
+                player.startTone(ToneGenerator.TONE_DTMF_0 + index, 2000)
+            }
+        }
+
+        fun event(event: SipEvent) {
+            if (session.terminal && event.signal != Signal.CLOSED) return
+            when (event.signal) {
+                Signal.RINGING -> connection?.setRingbackRequested(true)
+                Signal.PROGRESS -> { session.progress(); connection?.setRingbackRequested(false) }
+                Signal.ESTABLISHED -> if (session.establish()) {
+                    timeout?.invoke()
+                    connection?.setRingbackRequested(false)
+                    mute(muted)
+                    connection?.connected()
+                }
+                Signal.MEDIA_READY -> session.mediaReady()
+                Signal.HELD, Signal.RESUMED -> {
+                    val held = event.signal == Signal.HELD
+                    if (session.requestedHold == held) {
+                        holdTimeout?.invoke()
+                        val next = session.holdResult(held)
+                        if (held) connection?.setOnHold() else connection?.connected()
+                        next?.let(::sendHold)
+                    }
+                }
+                Signal.REMOTE_HELD -> { session.remoteHold(true); silence() }
+                Signal.REMOTE_RESUMED -> session.remoteHold(false)
+                Signal.DTMF -> remoteTone(event.value.firstOrNull())
+                Signal.QUALITY -> quality = VoiceQuality.parse(event.value)
+                Signal.CLOSED -> finish(nextDisconnect ?: when {
+                    session.phase == CallPhase.RINGING -> DisconnectCause.MISSED
+                    event.code in setOf(486, 600) -> DisconnectCause.BUSY
+                    event.code in setOf(603, 607) -> DisconnectCause.REJECTED
+                    event.code < 0 || event.code >= 300 -> DisconnectCause.ERROR
+                    else -> DisconnectCause.REMOTE
+                }, event.code)
+                Signal.ERROR -> when (event.value) {
+                    "quality", "stats" -> Unit
+                    "hold" -> holdFailed()
+                    "digit" -> { session.tones.cancelAuto(); owner.show(R.string.runtime_tones) }
+                    else -> end(DisconnectCause.ERROR)
+                }
+                else -> Unit // Registration and diagnostic events have no call controls.
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.json text eol=lf
+assets/licenses/* text eol=lf

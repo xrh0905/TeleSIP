@@ -1,0 +1,56 @@
+{
+  "openssl": {
+    "archive": "openssl-3.5.10.tar.gz",
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+    "urls": [
+      "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+      "https://deb.debian.org/debian/pool/main/o/openssl/openssl_3.5.10.orig.tar.gz",
+      "https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/o/openssl/openssl_3.5.10.orig.tar.gz"
+    ]
+  },
+  "opus": {
+    "archive": "opus_1.6.1.orig.tar.xz",
+    "sha256": "001ac615b9f8f8994b229ad2b1a5969ed12ab48b0d154d0af1016a5899cd6ba1",
+    "urls": [
+      "https://deb.debian.org/debian/pool/main/o/opus/opus_1.6.1.orig.tar.xz",
+      "https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/o/opus/opus_1.6.1.orig.tar.xz"
+    ]
+  },
+  "libg722": {
+    "archive": "libg722-1.2.8.tar.gz",
+    "sha256": "2e2801208606601b6b5c91ccc90e158196d7fda4ca0ff0e26c7d93266c1993c2",
+    "urls": [
+      "https://codeload.github.com/sippy/libg722/tar.gz/4c2e79c5cbcb5ee12a97a16002a073ac83396480"
+    ]
+  },
+  "re": {
+    "archive": "re-4.14.0.tar.gz",
+    "sha256": "0ba34815b2760165e9b8df447e721846aa9163293589d89a944451c6dabb1828",
+    "urls": [
+      "https://codeload.github.com/baresip/re/tar.gz/7e18b65d09696a1b0418888d82be2e44e2917af6"
+    ]
+  },
+  "baresip": {
+    "archive": "baresip-4.14.0.tar.gz",
+    "sha256": "f4c428a41fb00a3c9979b473520581b60c6f01301d94a099c1a4b1cf6b46893b",
+    "urls": [
+      "https://codeload.github.com/baresip/baresip/tar.gz/96a5de241db5f6a57fab30e8b73f9f54bdf9be53"
+    ]
+  },
+  "make": {
+    "archive": "make-4.4.1-3-x86_64.pkg.tar.zst",
+    "sha256": "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d",
+    "urls": [
+      "https://repo.msys2.org/msys/x86_64/make-4.4.1-3-x86_64.pkg.tar.zst",
+      "https://mirrors.tuna.tsinghua.edu.cn/msys2/msys/x86_64/make-4.4.1-3-x86_64.pkg.tar.zst"
+    ]
+  },
+  "perl": {
+    "archive": "perl-5.42.3-5-x86_64.pkg.tar.zst",
+    "sha256": "fe3076e4066df5f34feed3be5a382bb54b631c0f1d80175e2ca29392191b69d3",
+    "urls": [
+      "https://repo.msys2.org/msys/x86_64/perl-5.42.3-5-x86_64.pkg.tar.zst",
+      "https://mirrors.tuna.tsinghua.edu.cn/msys2/msys/x86_64/perl-5.42.3-5-x86_64.pkg.tar.zst"
+    ]
+  }
+}

@@ -1,0 +1,44 @@
+# TeleSIP
+
+TeleSIP 是一款使用 Android 系统电话界面的原生 SIP 拨号盘。每台设备保存一个账户，可在同一账户上独立控制两路语音通话。系统电话应用负责来电、通话控制、音频路由和通话记录。无需更换默认电话应用。
+
+**0.1.0 预览版** 面向 Android 17，最低安装版本为 Android 14，包名 `io.github.xrh0905.telesip`。支持 TLS、强制 SRTP、后台接听、联系人、P/W 后拨和语音信箱。通话通知展示编解码器和可用的 RTCP 指标。最近通话及 SIM 通话状态由用户选择是否授权。
+
+- [安装、配置与操作](docs/使用指南.md)
+- [开发与自动化测试](tests/README.md)
+- [架构及状态边界](docs/实现说明.md)
+- [原生依赖与离线编译](native/README.md) · [原生组件许可](native/assets/licenses/NOTICE.txt)
+- [Android 与测试依赖许可](docs/依赖许可.md)
+
+## 构建应用
+
+使用 Windows x64、JDK 21、PowerShell 7.3 或以上版本、Git for Windows、curl 和支持 zstd 的 tar。为避免 Win32 路径问题，建议使用较短的无空格工作目录。Android SDK 需要 Platform 37.0 和 37.2、Build Tools 36.0.0、NDK 30.0.16248370、CMake 3.31.6 和 Platform Tools。
+
+```powershell
+$env:ANDROID_HOME = 'D:\AndroidSDK'
+& "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platform-tools' 'platforms;android-37.0' 'platforms;android-37.2' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.31.6'
+./package.ps1 -Sdk $env:ANDROID_HOME -TestApk
+```
+
+首次构建需要网络。上游仓库访问不稳定时可添加 `-Mirror`。缓存完整后使用相同参数并添加 `-Offline`。同时运行模拟器时可用 `-LowMemory` 限制 Gradle 并发和堆大小。原生构建的源码和工具哈希记录在 `native/sources.json`，Gradle 发行包哈希记录在 Wrapper 配置中。
+
+打包脚本执行 JVM 测试、Android Lint、双 ABI 编译和 APK 校验。输出位于 `dist/`，包含供自动化调试的 `TeleSIP-debug.apk`、供维护者另行签名的 `TeleSIP-release-unsigned.apk` 和 `SHA256SUMS`。添加 `-TestApk` 后，还会用本机 Android 开发密钥签名压缩后的 Release 包，生成适合试用的 `TeleSIP-test.apk`。调试包和试用包都使用开发签名。正式发行请使用独立保管的签名密钥。不同签名的 APK 无法直接互相覆盖。
+
+单独运行构建或测试可使用 `./gradlew.bat :app:assembleDebug`、`./gradlew.bat :core:test`、`./gradlew.bat :app:lintDebug`。集成测试会生成系统通话记录，请使用专用模拟器。
+
+## 构建独立的 TelecomProbe 原型
+
+Windows PowerShell、JDK 21、Android SDK Platform 37.0 和 Build Tools 36.0.0。支持 Android 14 及以上设备。
+
+```powershell
+./build.ps1 -Sdk D:\AndroidSDK
+adb -s <设备序列号> install -r TelecomProbe.apk
+```
+
+安装后注册并手动启用两条模拟线路。测试可能响铃、占用系统通话和生成通话记录。不要把测试账户设为默认出局线路，结束后移除线路。
+
+原型代码位于 `src/`，清单和构建脚本位于根目录。
+
+## 许可证
+
+TeleSIP 自有代码采用 [BSD-3-Clause](LICENSE)。上游组件及其补丁保留相应的版权声明与许可条款。二进制发行包附带 [第三方声明](native/assets/licenses/)。

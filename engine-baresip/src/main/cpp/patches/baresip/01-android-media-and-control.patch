@@ -1,0 +1,1069 @@
+diff --git a/include/baresip.h b/include/baresip.h
+index d561ef6..c971752 100644
+--- a/include/baresip.h
++++ b/include/baresip.h
+@@ -238,11 +238,15 @@ void call_hangupf(struct call *call, uint16_t scode, const char *reason,
+ int  call_set_close_headers(struct call *call, const char *fmt, ...);
+ int  call_modify(struct call *call);
+ int  call_hold(struct call *call, bool hold);
++int  call_request_hold(struct call *call, bool hold, sip_resp_h *handler,
++		       void *arg);
++int  call_restore_hold(struct call *call, bool hold);
+ void call_set_audio_ldir(struct call *call, enum sdp_dir dir);
+ void call_set_video_ldir(struct call *call, enum sdp_dir dir);
+ int  call_set_video_dir(struct call *call, enum sdp_dir dir);
+ int  call_update_media(struct call *call);
+ int  call_send_digit(struct call *call, char key);
++int  call_send_digit_info(struct call *call, char key, uint32_t duration_ms);
+ bool call_has_audio(const struct call *call);
+ bool call_has_video(const struct call *call);
+ bool call_early_video_available(const struct call *call);
+@@ -938,6 +942,8 @@ enum bevent_ev {
+ 	BEVENT_CUSTOM,
+ 	BEVENT_SIPSESS_CONN,
+ 	BEVENT_SIPSESS_FAILED,
++	BEVENT_MWI_CLOSED,
++	BEVENT_MWI_PUSH,
+ 
+ 	BEVENT_MAX,
+ };
+@@ -1467,6 +1473,8 @@ uint64_t audio_jb_current_value(const struct audio *au);
+ int  audio_set_bitrate(struct audio *au, uint32_t bitrate);
+ bool audio_rxaubuf_started(const struct audio *au);
+ int  audio_update(struct audio *a);
++int  audio_allow_devices(struct audio *a, enum sdp_dir allowed);
++bool audio_capture_ready(const struct audio *a);
+ int  audio_start_source(struct audio *a, struct list *ausrcl,
+ 			struct list *aufiltl);
+ void audio_stop(struct audio *a);
+@@ -1549,6 +1557,8 @@ typedef void (stream_error_h)(struct stream *strm, int err, void *arg);
+ 
+ int stream_update(struct stream *s);
+ const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm);
++struct rtcp_quality;
++void stream_quality(const struct stream *strm, struct rtcp_quality *out);
+ int stream_jbuf_stats(const struct stream *strm, struct jbuf_stat *s);
+ struct sdp_media *stream_sdpmedia(const struct stream *s);
+ uint32_t stream_metric_get_tx_n_packets(const struct stream *strm);
+diff --git a/modules/mwi/mwi.c b/modules/mwi/mwi.c
+index 1058c8d..a976d1e 100644
+--- a/modules/mwi/mwi.c
++++ b/modules/mwi/mwi.c
+@@ -21,10 +21,11 @@ struct mwi {
+ 	struct sipsub *sub;
+ 	struct ua *ua;
+ 	struct tmr tmr;
+-	bool shutdown;
++	uint64_t started;
++	unsigned failures;
++	bool blocked;
+ };
+ 
+-static struct tmr tmr;
+ static struct list mwil;
+ 
+ 
+@@ -39,10 +40,57 @@ static void destructor(void *arg)
+ }
+ 
+ 
+-static void deref_handler(void *arg)
++static void subscribe_handler(void *arg);
++
++
++/* Retry-After may have a comment or a duration parameter after the
++ * delta-seconds. Saturate instead of wrapping a very long delay. */
++static uint32_t retry_seconds(const struct pl *value)
+ {
+-	struct mwi *mwi = arg;
+-	mem_deref(mwi);
++	uint32_t seconds = 0;
++
++	for (size_t i = 0; i < value->l; ++i) {
++		unsigned d = (unsigned)(value->p[i] - '0');
++		if (d > 9)
++			break;
++		if (seconds > (UINT32_MAX - d) / 10)
++			return UINT32_MAX;
++		seconds = seconds * 10 + d;
++	}
++	return seconds;
++}
++
++
++static bool retryable(int code, const struct sipevent_substate *state)
++{
++	if (state && (state->reason == SIPEVENT_REJECTED ||
++		      state->reason == SIPEVENT_NORESOURCE))
++		return false;
++	return code < 0 || code == 408 || code == 429 || code == 480 ||
++		code == 481 || code == 486 || code == 491 || code == 500 ||
++		code == 502 || code == 503 || code == 504 || code == 600;
++}
++
++
++static void disconnected(struct mwi *mwi, int code, bool retry,
++			 uint32_t retry_after)
++{
++	/* Keep one owner across REGISTER refreshes, including after a
++	 * permanent refusal (e.g. 403, 405, 489). Only actual unregister
++	 * or account shutdown discards that state. Push is independent. */
++	mwi->blocked = !retry;
++	if (retry) {
++		if (tmr_jiffies() - mwi->started >= 120000)
++			mwi->failures = 0;
++
++		uint32_t seconds = MIN(2u << mwi->failures, 300u);
++		if (mwi->failures < 8)
++			++mwi->failures;
++
++		tmr_start(&mwi->tmr, MAX(retry_after, seconds) * 1000ULL +
++			  rand_u16() % 1000, subscribe_handler, mwi);
++	}
++	bevent_ua_emit(BEVENT_MWI_CLOSED, mwi->ua, "%d", code);
+ }
+ 
+ 
+@@ -59,15 +107,12 @@ static void notify_handler(struct sip *sip, const struct sip_msg *msg,
+ {
+ 	struct mwi *mwi = arg;
+ 
+-	if (mbuf_get_left(msg->mb)) {
++	if (ua_isregistered(mwi->ua) && mbuf_get_left(msg->mb)) {
+ 		bevent_ua_emit(BEVENT_MWI_NOTIFY, mwi->ua, "%b",
+ 			  mbuf_buf(msg->mb), mbuf_get_left(msg->mb));
+ 	}
+ 
+ 	(void)sip_treply(NULL, sip, msg, 200, "OK");
+-
+-	if (mwi->shutdown)
+-		mem_deref(mwi);
+ }
+ 
+ 
+@@ -76,37 +121,44 @@ static void close_handler(int err, const struct sip_msg *msg,
+ 			  void *arg)
+ {
+ 	struct mwi *mwi = arg;
+-	(void)substate;
+-
+-	info("mwi: subscription for %s closed: %s (%u %r)\n",
+-	     account_aor(ua_account(mwi->ua)),
+-	     err ? strerror(err) : "",
+-	     err ? 0 : msg->scode,
+-	     err ? 0 : &msg->reason);
++	const struct sip_hdr *hdr = msg ? sip_msg_hdr(msg, SIP_HDR_RETRY_AFTER)
++					: NULL;
++	uint32_t wait = hdr ? retry_seconds(&hdr->val) : 0;
++	int code = msg && msg->scode >= 300 ? (int)msg->scode :
++		err ? -err : -ECANCELED;
++
++	if (substate && pl_isset(&substate->retry_after)) {
++		uint32_t delay = retry_seconds(&substate->retry_after);
++		wait = MAX(wait, delay);
++	}
+ 
+-	mem_deref(mwi);
++	/* libre detached our handlers before calling closeh. */
++	mwi->sub = mem_deref(mwi->sub);
++	disconnected(mwi, code, retryable(code, substate), wait);
+ }
+ 
+ 
+-static int mwi_subscribe(struct ua *ua)
++static int mwi_subscribe(struct mwi *mwi)
+ {
++	struct ua *ua = mwi->ua;
+ 	const char *aor = account_aor(ua_account(ua));
++	const char *mailbox = account_extra(ua_account(ua));
++	struct uri target = *account_luri(ua_account(ua));
++	char *destination = NULL;
+ 	const char *routev[1];
+-	struct mwi *mwi;
+ 	int err;
+ 
+-	mwi = mem_zalloc(sizeof(*mwi), destructor);
+-	if (!mwi)
+-		return ENOMEM;
+-
+-	list_append(&mwil, &mwi->le, mwi);
+-	mwi->ua = mem_ref(ua);
+-
+ 	routev[0] = ua_outbound(ua);
+ 
+ 	info("mwi: subscribing to messages for %s\n", aor);
+ 
+-	err = sipevent_subscribe(&mwi->sub, uag_sipevent_sock(), aor,
++	/* Only the subscription target changes. Keep From and Digest identity. */
++	if (str_isset(mailbox))
++		pl_set_str(&target.user, mailbox);
++	err = re_sdprintf(&destination, "%H", uri_encode, &target);
++	if (err)
++		return err;
++	err = sipevent_subscribe(&mwi->sub, uag_sipevent_sock(), destination,
+ 				 NULL, aor, "message-summary", NULL,
+ 	                         600, ua_cuser(ua),
+ 				 routev, routev[0] ? 1 : 0,
+@@ -114,14 +166,22 @@ static int mwi_subscribe(struct ua *ua)
+ 				 notify_handler, close_handler, mwi,
+ 				 "Accept:"
+ 				 " application/simple-message-summary\r\n");
+-	if (err) {
+-		warning("mwi: subscribe ERROR: %m\n", err);
+-	}
++	mem_deref(destination);
++	return err;
++}
+ 
+-	if (err)
+-		mem_deref(mwi);
+ 
+-	return err;
++static void subscribe_handler(void *arg)
++{
++	struct mwi *mwi = arg;
++	int err;
++
++	if (mwi->sub || mwi->blocked || !ua_isregistered(mwi->ua))
++		return;
++	mwi->started = tmr_jiffies();
++	err = mwi_subscribe(mwi);
++	if (err)
++		disconnected(mwi, -err, true, 0);
+ }
+ 
+ 
+@@ -147,43 +207,26 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
+ 	const struct account *acc = ua_account(ua);
+ 	(void)arg;
+ 
+-	if (ev == BEVENT_REGISTER_OK) {
+-
+-		if (!mwi_find(ua) && account_mwi(acc))
+-			mwi_subscribe(ua);
+-	}
+-	else if (ev == BEVENT_SHUTDOWN ||
+-		 (ev == BEVENT_UNREGISTERING &&
+-		  str_cmp(account_sipnat(acc), "outbound") == 0)) {
+-
++	if (ev == BEVENT_REGISTER_OK && account_mwi(acc) && ua_isregistered(ua)) {
+ 		struct mwi *mwi = mwi_find(ua);
+-
+-		if (mwi) {
+-
+-			info("mwi: shutdown of %s\n", account_aor(acc));
+-
+-			mwi->shutdown = true;
+-
+-			if (mwi->sub) {
+-				mwi->sub = mem_deref(mwi->sub);
+-				tmr_start(&mwi->tmr, 500, deref_handler, mwi);
++		if (!mwi) {
++			mwi = mem_zalloc(sizeof(*mwi), destructor);
++			if (!mwi) {
++				bevent_ua_emit(BEVENT_MWI_CLOSED, ua, "%d", -ENOMEM);
++				return;
+ 			}
+-			else
+-				mem_deref(mwi);
++			list_append(&mwil, &mwi->le, mwi);
++			mwi->ua = mem_ref(ua);
+ 		}
++		/* A backoff can finish during an explicit registration refresh. */
++		if (!tmr_isrunning(&mwi->tmr))
++			subscribe_handler(mwi);
+ 	}
+-}
+-
+-
+-static void tmr_handler(void *arg)
+-{
+-	struct le *le;
+-
+-	(void)arg;
+-
+-	for (le = list_head(&mwil); le; le = le->next) {
+-		struct mwi *mwi = le->data;
+-		mwi_subscribe(mwi->ua);
++	else if (ev == BEVENT_SHUTDOWN || ev == BEVENT_UNREGISTERING) {
++		/* The destructor cancels the retry and releases the subscription.
++		 * libre switches to internal handlers and retains its own account
++		 * reference while Expires: 0 and the final NOTIFY are in flight. */
++		mem_deref(mwi_find(ua));
+ 	}
+ }
+ 
+@@ -191,7 +234,6 @@ static void tmr_handler(void *arg)
+ static int module_init(void)
+ {
+ 	list_init(&mwil);
+-	tmr_start(&tmr, 1, tmr_handler, 0);
+ 
+ 	return bevent_register(event_handler, NULL);
+ }
+@@ -200,7 +242,6 @@ static int module_init(void)
+ static int module_close(void)
+ {
+ 	bevent_unregister(event_handler);
+-	tmr_cancel(&tmr);
+ 	list_flush(&mwil);
+ 
+ 	return 0;
+diff --git a/modules/srtp/srtp.c b/modules/srtp/srtp.c
+index ffd1ea1..ac9322c 100644
+--- a/modules/srtp/srtp.c
++++ b/modules/srtp/srtp.c
+@@ -42,6 +42,7 @@ struct menc_st {
+ 	struct srtp *srtp_tx, *srtp_rx;
+ 	mtx_t *mtx_tx, *mtx_rx;
+ 	RE_ATOMIC bool use_srtp;
++	bool mandatory;
+ 	RE_ATOMIC bool got_sdp;
+ 	char *crypto_suite;
+ 
+@@ -199,8 +200,13 @@ static bool send_handler(int *err, struct sa *dst, struct mbuf *mb, void *arg)
+ 	int lerr = 0;
+ 	(void)dst;
+ 
+-	if (!re_atomic_rlx(&st->use_srtp) || !is_rtp_or_rtcp(mb))
++	if (!is_rtp_or_rtcp(mb))
+ 		return false;
++	if (!re_atomic_rlx(&st->use_srtp)) {
++		if (st->mandatory)
++			*err = EACCES;
++		return st->mandatory;
++	}
+ 
+ 	lerr = mtx_trylock(st->mtx_tx) != thrd_success;
+ 	if (lerr)
+@@ -245,8 +251,10 @@ static bool recv_handler(struct sa *src, struct mbuf *mb, void *arg)
+ 	if (!re_atomic_rlx(&st->got_sdp))
+ 		return true;  /* drop the packet */
+ 
+-	if (!re_atomic_rlx(&st->use_srtp) || !is_rtp_or_rtcp(mb))
++	if (!is_rtp_or_rtcp(mb))
+ 		return false;
++	if (!re_atomic_rlx(&st->use_srtp))
++		return st->mandatory;
+ 
+ 	err = mtx_trylock(st->mtx_rx) != thrd_success;
+ 	if (err)
+@@ -497,6 +505,8 @@ static int media_alloc(struct menc_media **stp, struct menc_sess *sess,
+ 		st->sess = sess;
+ 		st->sdpm = mem_ref(sdpm);
+ 		st->strm = strm;
++		st->mandatory = !str_cmp(sdp_media_proto(sdpm), "RTP/SAVP") ||
++			!str_cmp(sdp_media_proto(sdpm), "RTP/SAVPF");
+ 
+ 		if (0 == str_cmp(sdp_media_proto(sdpm), "RTP/AVP")) {
+ 			err = sdp_media_set_alt_protos(st->sdpm, 4,
+@@ -546,11 +556,15 @@ static int media_alloc(struct menc_media **stp, struct menc_sess *sess,
+ 		}
+ 	}
+ 
++	if (!rattr && st->mandatory && sdp_media_rport(sdpm)) {
++		err = EACCES;
++		goto out;
++	}
+ 	if (!rattr)
+ 		err = sdp_enc(st, sdpm, 1, st->crypto_suite);
+ 
+  out:
+-	if (err)
++	if (err && !*stp)
+ 		mem_deref(st);
+ 	else
+ 		*stp = (struct menc_media *)st;
+@@ -569,6 +583,7 @@ static struct menc menc_srtp_opt = {
+ 
+ static struct menc menc_srtp_mand = {
+ 	.id        = "srtp-mand",
++	.wait_secure = true,
+ 	.sdp_proto = "RTP/SAVP",
+ 	.sessh     = session_alloc,
+ 	.mediah    = media_alloc,
+@@ -577,6 +592,7 @@ static struct menc menc_srtp_mand = {
+ 
+ static struct menc menc_srtp_mandf = {
+ 	.id        = "srtp-mandf",
++	.wait_secure = true,
+ 	.sdp_proto = "RTP/SAVPF",
+ 	.sessh     = session_alloc,
+ 	.mediah    = media_alloc,
+diff --git a/modules/turn/turn.c b/modules/turn/turn.c
+index fcc3b5a..8acbae4 100644
+--- a/modules/turn/turn.c
++++ b/modules/turn/turn.c
+@@ -29,6 +29,8 @@ struct mnat_sess {
+ 	int mediac;
+ 	int proto;
+ 	bool secure;
++	struct tls *tls;
++	char *tls_host;
+ };
+ 
+ 
+@@ -59,6 +61,8 @@ static void session_destructor(void *arg)
+ 	mem_deref(sess->dnsq);
+ 	mem_deref(sess->user);
+ 	mem_deref(sess->pass);
++	mem_deref(sess->tls);
++	mem_deref(sess->tls_host);
+ }
+ 
+ 
+@@ -278,10 +282,11 @@ static int media_start(struct mnat_sess *sess, struct mnat_media *m)
+ 				break;
+ #ifdef USE_TLS
+ 			if (sess->secure) {
+-				struct tls *tls = uag_tls();
+-
+-				err = tls_start_tcp(&comp->tlsc, tls,
++				err = tls_start_tcp(&comp->tlsc, sess->tls,
+ 						    comp->tc, 0);
++				if (!err)
++					err = tls_set_verify_server(comp->tlsc,
++								sess->tls_host);
+ 				if (err)
+ 					break;
+ 			}
+@@ -361,6 +366,8 @@ static int session_alloc(struct mnat_sess **sessp,
+ 		break;
+ 
+ 	case STUN_SCHEME_TURNS:
++		if (srv->proto != IPPROTO_TCP)
++			return EPROTONOSUPPORT;
+ 		stun_usage = stuns_usage_relay;
+ 		break;
+ 
+@@ -394,6 +401,22 @@ static int session_alloc(struct mnat_sess **sessp,
+ 	sess->proto  = srv->proto;
+ #ifdef USE_TLS
+ 	sess->secure = srv->scheme == STUN_SCHEME_TURNS;
++	if (sess->secure) {
++		err = str_dup(&sess->tls_host, srv->host);
++		if (!err)
++			err = tls_alloc(&sess->tls, TLS_METHOD_TLS, NULL, NULL);
++		if (!err)
++			err = tls_add_cafile_path(sess->tls,
++						  conf_config()->sip.cafile,
++						  NULL);
++		if (err)
++			goto out;
++	}
++#else
++	if (srv->scheme == STUN_SCHEME_TURNS) {
++		err = EPROTONOSUPPORT;
++		goto out;
++	}
+ #endif
+ 	sess->estabh = estabh;
+ 	sess->arg    = arg;
+diff --git a/src/audio.c b/src/audio.c
+index ff8b276..7e7e07b 100644
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -95,6 +95,9 @@ struct autx {
+ 	uint64_t ts_ext;              /**< Ext. Timestamp for outgoing RTP */
+ 	uint32_t ts_base;             /**< First timestamp sent            */
+ 	uint32_t ts_tel;              /**< Timestamp for Telephony Events  */
++	uint64_t tel_base;            /**< Shared audio/event epoch        */
++	uint32_t tel_rate;            /**< Negotiated event clock in Hz    */
++	int tel_pt;                   /**< Negotiated event payload type   */
+ 	size_t psize;                 /**< Packet size for sending         */
+ 	bool marker;                  /**< Marker bit for outgoing RTP     */
+ 	RE_ATOMIC bool muted;         /**< Audio source is muted           */
+@@ -130,6 +133,7 @@ struct audio {
+ 	char *ausrc_mod;              /**< Initial audio source module     */
+ 	char *ausrc_dev;              /**< Initial audio source device     */
+ 	bool started;                 /**< Stream is started flag          */
++	enum sdp_dir allowed;         /**< Local Telecom audio permission  */
+ 	bool level_enabled;           /**< Audio level RTP ext. enabled    */
+ 	RE_ATOMIC bool conference;    /**< Local conference flag           */
+ 	uint8_t extmap_aulevel;       /**< ID Range 1-14 inclusive         */
+@@ -195,6 +199,8 @@ static void stop_tx(struct autx *tx, struct audio *a)
+ 
+ 	stream_enable_tx(a->strm, false);
+ 	stop_transmit_thread(tx);
++	telev_clear_tx(a->telev);
++	tx->cur_key = 0;
+ 
+ 	/* audio source must be stopped first */
+ 	tx->ausrc = mem_deref(tx->ausrc);
+@@ -497,31 +503,38 @@ static const struct sdp_format *telev_rformat(const struct audio *a,
+ }
+ 
+ 
+-static void check_telev(struct audio *a, struct autx *tx)
++static void check_telev(struct audio *a, struct autx *tx, uint64_t frame_ts)
+ {
+-	const struct sdp_format *fmt;
+ 	struct mbuf *mb = tx->mb_telev;
+ 	bool marker = false;
++	uint32_t offset;
+ 	int err;
+ 
++	if (!tx->tel_rate)
++		return;
++
+ 	mb->pos = mb->end = STREAM_PRESZ;
+ 
+ 	mtx_lock(tx->mtx);
+ 	err = telev_poll(a->telev, &marker, mb);
++	offset = telev_ts_offset(a->telev);
+ 	mtx_unlock(tx->mtx);
+ 	if (err)
+ 		return;
+ 
+-	if (marker)
+-		tx->ts_tel = (uint32_t)tx->ts_ext;
+-
+-	fmt = telev_rformat(a, tx);
+-	if (!fmt)
+-		return;
++	/* The event starts at the beginning of this audio frame. Preserve
++	 * the random RTP epoch and convert only elapsed audio clock ticks.
++	 * Keep the timestamp constant until the next long-event segment. */
++	if (marker) {
++		uint64_t elapsed = frame_ts - tx->tel_base;
++		tx->ts_tel = (uint32_t)(tx->tel_base +
++				elapsed * tx->tel_rate / tx->ac->crate);
++	}
+ 
+ 	mb->pos = STREAM_PRESZ;
+ 	mtx_lock(a->tx.mtx);
+-	err = stream_send(a->strm, false, marker, fmt->pt, tx->ts_tel, mb);
++	err = stream_send(a->strm, false, marker, tx->tel_pt,
++			  tx->ts_tel + offset, mb);
+ 	mtx_unlock(a->tx.mtx);
+ 	if (err) {
+ 		warning("audio: telev: stream_send %m\n", err);
+@@ -955,6 +968,7 @@ static int tx_thread(void *arg)
+ 
+ 		size_t psize = tx->psize;
+ 		uint32_t ptime = tx->ptime;
++		uint64_t frame_ts = tx->ts_ext;
+ 
+ 		mtx_unlock(tx->mtx);
+ 
+@@ -986,7 +1000,7 @@ static int tx_thread(void *arg)
+ 		/* Exact timing: send Telephony-Events from here.
+ 		 * Be aware check_telev sets tx->mtx, so it must released!
+ 		 */
+-		check_telev(a, tx);
++		check_telev(a, tx, frame_ts);
+ 
+ loop:
+ 		mtx_lock(tx->mtx);
+@@ -1278,11 +1292,11 @@ int audio_update(struct audio *a)
+ 	m = stream_sdpmedia(audio_strm(a));
+ 
+ 	if (!sdp_media_disabled(m)) {
+-		dir = sdp_media_dir(m);
++		dir = sdp_media_dir(m) & a->allowed;
+ 		sc = sdp_media_rformat(m, NULL);
+ 	}
+ 
+-	if (!sc || !sc->data) {
++	if (dir == SDP_INACTIVE || !sc || !sc->data) {
+ 		info("audio: stream is disabled\n");
+ 		audio_stop(a);
+ 		return 0;
+@@ -1337,6 +1351,31 @@ int audio_update(struct audio *a)
+ }
+ 
+ 
++/* SDP does not grant permission to open Android audio devices. Keep both
++ * closed until the app explicitly authorises a direction for this call. */
++int audio_allow_devices(struct audio *a, enum sdp_dir allowed)
++{
++	if (!a)
++		return EINVAL;
++	if (a->allowed == allowed)
++		return 0;
++	a->allowed = allowed;
++	if (allowed == SDP_INACTIVE || !stream_is_ready(a->strm)) {
++		audio_stop(a);
++		return 0;
++	}
++	return audio_update(a);
++}
++
++
++bool audio_capture_ready(const struct audio *a)
++{
++	return a && a->tx.ausrc && re_atomic_rlx(&a->tx.thr.run) &&
++		stream_is_ready(a->strm) &&
++		(sdp_media_dir(stream_sdpmedia(a->strm)) & SDP_SENDONLY);
++}
++
++
+ /**
+  * Start the audio source
+  *
+@@ -1428,14 +1467,17 @@ int audio_encoder_set(struct audio *a, const struct aucodec *ac,
+ 		      int pt_tx, const char *params)
+ {
+ 	struct autx *tx;
++	const struct sdp_format *event;
++	bool new_clock;
+ 	int err = 0;
+ 
+-	if (!a || !ac)
++	if (!a || !ac || !ac->crate)
+ 		return EINVAL;
+ 
+ 	tx = &a->tx;
+ 
+ 	stop_transmit_thread(tx);
++	new_clock = !tx->ac || tx->ac->crate != ac->crate;
+ 
+ 	if (ac != tx->ac) {
+ 		info("audio: Set audio encoder: %s %uHz %dch\n",
+@@ -1476,12 +1518,26 @@ int audio_encoder_set(struct audio *a, const struct aucodec *ac,
+ 	stream_update_encoder(a->strm, pt_tx);
+ 	mtx_unlock(a->tx.mtx);
+ 
+-	telev_set_srate(a->telev, ac->crate);
+-
+ 	/* use a codec-specific ptime */
+ 	if (ac->ptime)
+ 		tx->ptime = ac->ptime;
+ 
++	/* Select once while the sender is stopped. The remote SDP can
++	 * change on a re-INVITE. Never dereference its lists on the audio
++	 * thread or continue an old event on a newly negotiated payload. */
++	event = telev_rformat(a, tx);
++	if (new_clock || !event || tx->tel_rate != event->srate)
++		tx->tel_base = tx->ts_ext;
++	if (new_clock || !event || tx->tel_rate != event->srate ||
++	    tx->tel_pt != event->pt) {
++		telev_clear_tx(a->telev);
++		tx->cur_key = 0;
++	}
++	tx->tel_pt = event ? event->pt : -1;
++	tx->tel_rate = event ? event->srate : 0;
++	if (event)
++		err = telev_set_clock(a->telev, tx->tel_rate, tx->ptime);
++
+ 	return err;
+ }
+ 
+@@ -1533,7 +1589,8 @@ int audio_decoder_set(struct audio *a, const struct aucodec *ac,
+ 	}
+ 
+ 	stream_set_srate(a->strm, 0, ac->crate);
+-	if (reset || !aurecv_player_started(a->aur))
++	if ((a->allowed & SDP_RECVONLY) &&
++	    (reset || !aurecv_player_started(a->aur)))
+ 		err |= aurecv_start_player(a->aur, baresip_auplayl());
+ 
+ 	return err;
+diff --git a/src/bevent.c b/src/bevent.c
+index 9e05045..600d6a9 100644
+--- a/src/bevent.c
++++ b/src/bevent.c
+@@ -737,6 +737,8 @@ const char *bevent_str(enum bevent_ev ev)
+ 	case BEVENT_FALLBACK_FAIL:        return "FALLBACK_FAIL";
+ 	case BEVENT_UNREGISTERING:        return "UNREGISTERING";
+ 	case BEVENT_MWI_NOTIFY:           return "MWI_NOTIFY";
++	case BEVENT_MWI_CLOSED:           return "MWI_CLOSED";
++	case BEVENT_MWI_PUSH:             return "MWI_PUSH";
+ 	case BEVENT_CREATE:               return "CREATE";
+ 	case BEVENT_SHUTDOWN:             return "SHUTDOWN";
+ 	case BEVENT_EXIT:                 return "EXIT";
+diff --git a/src/call.c b/src/call.c
+index ade78b0..d6cecf6 100644
+--- a/src/call.c
++++ b/src/call.c
+@@ -92,7 +92,6 @@ struct call {
+ 
+ 
+ static int send_invite(struct call *call);
+-static int send_dtmf_info(struct call *call, char key);
+ static struct call *call_find_replaces(const struct list *calls,
+ 				       const struct pl *hdr);
+ 
+@@ -267,7 +266,9 @@ static int call_apply_sdp(struct call *call)
+ 	FOREACH_STREAM {
+ 		struct stream *strm = le->data;
+ 
+-		stream_update(strm);
++		err = stream_update(strm);
++		if (err)
++			return err;
+ 
+ 		if (stream_is_ready(strm)) {
+ 
+@@ -1503,6 +1504,37 @@ int call_hold(struct call *call, bool hold)
+ }
+ 
+ 
++/* Roll back locally after a rejected re-INVITE without generating another. */
++int call_restore_hold(struct call *call, bool hold)
++{
++	struct le *le;
++	if (!call || !call->sess)
++		return EINVAL;
++	call->on_hold = hold;
++	FOREACH_STREAM
++		stream_hold(le->data, hold);
++	return call_update_media(call);
++}
++
++
++int call_request_hold(struct call *call, bool hold, sip_resp_h *handler,
++		      void *arg)
++{
++	int err;
++	if (!call || !call->sess || !handler || call->on_hold == hold)
++		return EINVAL;
++	err = sipsess_watch_modify(call->sess, handler, arg);
++	if (err)
++		return err;
++	err = call_hold(call, hold);
++	if (err) {
++		(void)sipsess_watch_modify(call->sess, NULL, NULL);
++		(void)call_restore_hold(call, !hold);
++	}
++	return err;
++}
++
++
+ /**
+  * Sets the audio local direction of the given call
+  *
+@@ -1840,7 +1872,7 @@ int call_send_digit(struct call *call, char key)
+ 
+ 	if (info) {
+ 		if (key != KEYCODE_REL) {
+-			err = send_dtmf_info(call, key);
++			err = call_send_digit_info(call, key, 250);
+ 		}
+ 	}
+ 	else {
+@@ -2019,6 +2051,11 @@ static int sipsess_answer_handler(const struct sip_msg *msg, void *arg)
+ 		return err;
+ 	}
+ 
++	/* A syntactically valid answer can still omit or reject our only
++	 * media stream. Inactive audio with a negotiated codec is valid. */
++	if (call_state(call) == CALL_STATE_ESTABLISHED && !sdp_media_rcodec(m))
++		return EPROTO;
++
+ 	if (detect_hold_resume(&hold_ev, call, old_rdir, false))
+ 		bevent_call_emit(hold_ev, call, "");
+ 
+@@ -2731,10 +2768,16 @@ static int call_print_replaces(struct re_printf *pf, const struct call *call) {
+ 
+ static int send_invite(struct call *call)
+ {
+-	const char *routev[1];
++	/* One registrar proxy followed by the optional INVITE route. */
++	const char *routev[2];
++	unsigned routec = 0;
+ 	int err;
+ 
+-	routev[0] = account_outbound(call->acc, 0);
++	for (unsigned i = 0; i < 2; ++i) {
++		const char *route = account_outbound(call->acc, i);
++		if (str_isset(route))
++			routev[routec++] = route;
++	}
+ 
+ 	if (!list_isempty(&call->streaml)) {
+ 		err = bevent_call_emit(BEVENT_CALL_LOCAL_SDP, call, "offer");
+@@ -2747,8 +2790,7 @@ static int send_invite(struct call *call)
+ 			      call->local_name,
+ 			      call->local_uri,
+ 			      ua_cuser(call->ua),
+-			      routev[0] ? routev : NULL,
+-			      routev[0] ? 1 : 0,
++			      routec ? routev : NULL, routec,
+ 			      "application/sdp",
+ 			      auth_handler, call->acc, true,
+ 			      call->id,
+@@ -2784,7 +2826,7 @@ static int send_invite(struct call *call)
+ }
+ 
+ 
+-static int send_dtmf_info(struct call *call, char key)
++int call_send_digit_info(struct call *call, char key, uint32_t duration_ms)
+ {
+ 	struct mbuf *body;
+ 	int err;
+@@ -2796,8 +2838,15 @@ static int send_dtmf_info(struct call *call, char key)
+ 	    (key != '#'))
+ 		return EINVAL;
+ 
+-	body = mbuf_alloc(25);
+-	mbuf_printf(body, "Signal=%c\r\nDuration=250\r\n", key);
++	if (!call || !call->sess)
++		return EINVAL;
++	body = mbuf_alloc(40);
++	if (!body)
++		return ENOMEM;
++	err = mbuf_printf(body, "Signal=%c\r\nDuration=%u\r\n", key,
++			  duration_ms);
++	if (err)
++		goto out;
+ 	mbuf_set_pos(body, 0);
+ 
+ 	err = sipsess_info(call->sess, "application/dtmf-relay", body,
+diff --git a/src/core.h b/src/core.h
+index a64d520..8545a14 100644
+--- a/src/core.h
++++ b/src/core.h
+@@ -232,6 +232,7 @@ int  reg_register(struct reg *reg, const char *reg_uri,
+ void reg_unregister(struct reg *reg);
+ void reg_stop(struct reg *reg);
+ bool reg_isok(const struct reg *reg);
++bool reg_verified_flow(const struct reg *reg, const struct sip_msg *msg);
+ bool reg_failed(const struct reg *reg);
+ int  reg_debug(struct re_printf *pf, const struct reg *reg);
+ int  reg_json_api(struct odict *od, const struct reg *reg);
+@@ -370,6 +371,7 @@ int ua_print_require(struct re_printf *pf, const struct ua *ua);
+ struct call *ua_find_call_onhold(const struct ua *ua);
+ struct call *ua_find_active_call(struct ua *ua);
+ void ua_handle_options(struct ua *ua, const struct sip_msg *msg);
++bool ua_handle_mwi(struct ua *ua, const struct sip_msg *msg);
+ void ua_pub_contact_set(struct ua *ua, const char *uri);
+ bool ua_handle_refer(struct ua *ua, const struct sip_msg *msg);
+ void sipsess_conn_handler(const struct sip_msg *msg, void *arg);
+diff --git a/src/reg.c b/src/reg.c
+index 6179867..0a0da2b 100644
+--- a/src/reg.c
++++ b/src/reg.c
+@@ -16,6 +16,8 @@ struct reg {
+ 	int id;                      /**< Registration ID (for SIP outbound) */
+ 	int regint;                  /**< Registration interval              */
+ 	struct sa paddr;             /**< Peer Address                       */
++	void *verified_flow;         /**< Same verified TLS REGISTER socket   */
++	uint64_t valid_until;
+ 
+ 	/* status: */
+ 	uint16_t scode;              /**< Registration status code           */
+@@ -31,6 +33,7 @@ static void destructor(void *arg)
+ 	struct reg *reg = arg;
+ 
+ 	list_unlink(&reg->le);
++	mem_deref(reg->verified_flow);
+ 	mem_deref(reg->sipreg);
+ 	mem_deref(reg->srv);
+ 
+@@ -142,7 +145,7 @@ static void register_handler(int err, const struct sip_msg *msg, void *arg)
+ 
+ 		reg->scode = 999;
+ 
+-		bevent_ua_emit(evfail, reg->ua, "%m", err);
++		bevent_ua_emit(evfail, reg->ua, "%d 0", -err);
+ 		return;
+ 	}
+ 
+@@ -157,6 +160,12 @@ static void register_handler(int err, const struct sip_msg *msg, void *arg)
+ 		uint32_t n_bindings;
+ 
+ 		reg->paddr = msg->src;
++		reg->verified_flow = mem_deref(reg->verified_flow);
++		if (msg->tp == SIP_TRANSP_TLS && uag_cfg()->verify_server) {
++			reg->verified_flow = mem_ref(msg->sock);
++			reg->valid_until = tmr_jiffies() +
++				1000ULL * sipreg_proxy_expires(reg->sipreg);
++		}
+ 
+ 		n_bindings = sip_msg_hdr_count(msg, SIP_HDR_CONTACT);
+ 		reg->af    = sipmsg_af(msg);
+@@ -188,8 +197,8 @@ static void register_handler(int err, const struct sip_msg *msg, void *arg)
+ 			}
+ 		}
+ 
+-		bevent_ua_emit(evok, reg->ua,
+-			       "%u %r", msg->scode, &msg->reason);
++		bevent_ua_emit(evok, reg->ua, "%u %u", msg->scode,
++			       sipreg_proxy_expires(reg->sipreg));
+ 	}
+ 	else if (msg->scode >= 300) {
+ 
+@@ -198,8 +207,9 @@ static void register_handler(int err, const struct sip_msg *msg, void *arg)
+ 
+ 		reg->scode = msg->scode;
+ 
+-		bevent_ua_emit(evfail, reg->ua,
+-			       "%u %r", msg->scode, &msg->reason);
++		hdr = sip_msg_hdr(msg, SIP_HDR_RETRY_AFTER);
++		bevent_ua_emit(evfail, reg->ua, "%u %u", msg->scode,
++			       hdr ? pl_u32(&hdr->val) : 0);
+ 	}
+ }
+ 
+@@ -268,6 +278,7 @@ int reg_register(struct reg *reg, const char *reg_uri, const char *params,
+ 	acc = ua_account(reg->ua);
+ 
+ 	failed = sipreg_failed(reg->sipreg);
++	reg->verified_flow = mem_deref(reg->verified_flow);
+ 	reg->sipreg = mem_deref(reg->sipreg);
+ 	err = sipreg_alloc(&reg->sipreg, uag_sip(), reg_uri,
+ 			      account_aor(acc),
+@@ -323,6 +334,7 @@ void reg_stop(struct reg *reg)
+ 	if (!reg)
+ 		return;
+ 
++	reg->verified_flow = mem_deref(reg->verified_flow);
+ 	reg->sipreg = mem_deref(reg->sipreg);
+ 	reg->scode = 0;
+ }
+@@ -333,7 +345,16 @@ bool reg_isok(const struct reg *reg)
+ 	if (!reg || !reg->sipreg)
+ 		return false;
+ 
+-	return sipreg_registered(reg->sipreg) && reg->scode==200;
++	return sipreg_registered(reg->sipreg) && reg->scode / 100 == 2;
++}
++
++
++bool reg_verified_flow(const struct reg *reg, const struct sip_msg *msg)
++{
++	return reg_isok(reg) && msg && msg->tp == SIP_TRANSP_TLS &&
++		msg->sock && msg->sock == reg->verified_flow &&
++		sa_cmp(&reg->paddr, &msg->src, SA_ALL) &&
++		tmr_jiffies() < reg->valid_until;
+ }
+ 
+ 
+diff --git a/src/stream.c b/src/stream.c
+index f3d267a..06d5c6e 100644
+--- a/src/stream.c
++++ b/src/stream.c
+@@ -1145,6 +1145,16 @@ const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm)
+ }
+ 
+ 
++/* The receiver releases its lock before libre takes the RTCP lock.
++ * Copy values synchronously while the UA thread owns the live stream. */
++void stream_quality(const struct stream *strm, struct rtcp_quality *out)
++{
++	uint32_t ssrc;
++	int err = stream_ssrc_rx(strm, &ssrc);
++	rtcp_quality_get(stream_rtp_sock(strm), err ? NULL : &ssrc, out);
++}
++
++
+ /**
+  * Get the Jitter Buffer Statistics from a media stream
+  *
+diff --git a/src/ua.c b/src/ua.c
+index 96ccb55..7960784 100644
+--- a/src/ua.c
++++ b/src/ua.c
+@@ -2381,3 +2381,77 @@ bool ua_req_check_origin(const struct ua *ua, const struct sip_msg *msg)
+ 
+ 	return false;
+ }
++
++
++/* Message-Account is optional. If supplied it must refer to the selected
++ * mailbox, even when it differs from the account used for registration. */
++static bool mailbox_matches(const struct account *acc, const struct mbuf *mb)
++{
++	struct pl user = acc->luri.user;
++	const char *p = (const char *)mbuf_buf(mb);
++	const char *end = p + mbuf_get_left(mb);
++	if (str_isset(acc->extra))
++		pl_set_str(&user, acc->extra);
++
++	while (p < end) {
++		const char *eol = memchr(p, '\n', (size_t)(end-p));
++		if (!eol)
++			eol = end;
++		struct pl field = {p, (size_t)(eol-p)};
++		struct pl value;
++		if (!re_regex(field.p, field.l,
++			      "Message-Account:[ \t]*[^ \t\r\n]+",
++			      NULL, &value)) {
++			struct uri uri;
++			if (uri_decode(&uri, &value) || pl_cmp(&uri.user, &user))
++				return false;
++		}
++		p = eol == end ? end : eol+1;
++	}
++	return true;
++}
++
++
++/* A PBX may send unsolicited RFC 3842 NOTIFY on the REGISTER connection.
++ * An IP allowlist alone would permit spoofed UDP. Require the same verified
++ * TLS flow, an active binding and matching Contact/AOR and To identities.
++ * In-dialog requests continue to be validated by libre's subscription code. */
++bool ua_handle_mwi(struct ua *ua, const struct sip_msg *msg)
++{
++	const struct sip_hdr *hdr = sip_msg_hdr(msg, SIP_HDR_EVENT);
++	struct sipevent_event event;
++	struct le *le;
++	size_t len;
++	if (!hdr || sipevent_event_decode(&event, &hdr->val) ||
++	    pl_strcasecmp(&event.event, "message-summary"))
++		return false;
++
++	if (!ua || !account_mwi(ua->acc) ||
++	    (pl_cmp(&msg->uri.user, &ua->acc->luri.user) &&
++	     pl_strcmp(&msg->uri.user, ua_local_cuser(ua))) ||
++	    (pl_cmp(&msg->to.uri.user, &ua->acc->luri.user) &&
++	     pl_strcmp(&msg->to.uri.user, ua_local_cuser(ua))))
++		goto reject;
++
++	LIST_FOREACH(&ua->regl, le) {
++		if (reg_verified_flow(le->data, msg))
++			break;
++	}
++	if (!le)
++		goto reject;
++
++	len = mbuf_get_left(msg->mb);
++	if (!msg_ctype_cmp(&msg->ctyp, "application", "simple-message-summary") ||
++	    !len || len > 8192 || memchr(mbuf_buf(msg->mb), 0, len)) {
++		(void)sip_treply(NULL, uag_sip(), msg, 415, "Unsupported Media Type");
++		return true;
++	}
++	if (!mailbox_matches(ua->acc, msg->mb))
++		goto reject;
++	bevent_ua_emit(BEVENT_MWI_PUSH, ua, "%b", mbuf_buf(msg->mb), len);
++	(void)sip_treply(NULL, uag_sip(), msg, 200, "OK");
++	return true;
++reject:
++	(void)sip_treply(NULL, uag_sip(), msg, 403, "Forbidden");
++	return true;
++}
+diff --git a/src/uag.c b/src/uag.c
+index 41d036f..b0cf3b7 100644
+--- a/src/uag.c
++++ b/src/uag.c
+@@ -204,6 +204,13 @@ static bool request_handler(const struct sip_msg *msg, void *arg)
+ 
+ 	(void)arg;
+ 
++	if (!pl_strcmp(&msg->met, "NOTIFY") && !pl_isset(&msg->to.tag)) {
++		ua = uag_find_msg(msg);
++		if (!ua)
++			ua = uag_find(&msg->uri.user);
++		return ua_handle_mwi(ua, msg);
++	}
++
+ 	if (pl_strcmp(&msg->met, "OPTIONS") &&
+ 	    pl_strcmp(&msg->met, "REFER"))
+ 		return false;
+@@ -387,6 +394,7 @@ static int uag_transp_add(const struct sa *laddr)
+ 				if (err) {
+ 					warning("ua: tls_add_ca() failed:"
+ 						" %m\n", err);
++					return err;
+ 				}
+ 			}
+ 
+@@ -568,6 +576,7 @@ int ua_init(const char *software, bool udp, bool tcp, bool tls)
+ 	}
+ 
+ 	uag.cfg = &cfg->sip;
++	uag.delayed_close = false;
+ 	bsize = 16;
+ 
+ 	if (cfg->sip.transports) {

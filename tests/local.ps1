@@ -1,0 +1,104 @@
+#requires -Version 7.3
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
+    [string]$Sdk = $env:ANDROID_HOME,
+    [switch]$SkipBuild,
+    [switch]$Mirror,
+    [switch]$Extended
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$adb = Join-Path $Sdk 'platform-tools/adb.exe'
+if ((& $adb -s $Serial shell getprop ro.kernel.qemu).Trim() -ne '1') { throw 'Only disposable emulators are supported.' }
+Push-Location (Split-Path -Parent $PSScriptRoot)
+try {
+    $env:ANDROID_HOME = (Resolve-Path -LiteralPath $Sdk).Path
+    if (!$SkipBuild) {
+        $options = @()
+        if ($Mirror) { $options += '-Pmirror=cn' }
+        & ./gradlew.bat @options :tests:pbx:installDist :app:assembleDebug :app:assembleDebugAndroidTest
+    }
+    $path = (New-Item -ItemType Directory -Force "build/fixture-$Serial").FullName
+    $out = "$path/service.log"
+    $java = (Get-Command java.exe).Source
+    $server = Start-Process -FilePath $java -ArgumentList '-cp','tests/pbx/build/install/pbx/lib/*','LocalPeer' -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError "$path/error.log"
+    try {
+        $limit = (Get-Date).AddSeconds(20)
+        while (!(Select-String -Path $out -Pattern 'Local SIP fixture ready' -Quiet)) {
+            if ($server.HasExited -or (Get-Date) -gt $limit) { throw "Check $path/error.log. Local UDP and TCP port 15088 must be available." }
+            Start-Sleep -Milliseconds 250
+        }
+        $account = @{server='10.0.2.2';username='lab';port='15088';transport='udp';mwi='true';mwiTarget='2000';voicemail='*97';codecs='PCMU'}
+        function Invoke-LocalCase {
+            param([string]$Scenario,[string]$Destination='1000',[switch]$Provision,[switch]$Install)
+            Write-Host "Running $Scenario"
+            & ./tests/device.ps1 -Sdk $Sdk -Serial $Serial -Install:$Install -Provision:$Provision -Account $account -Scenario $Scenario -Destination $Destination
+        }
+        Invoke-LocalCase smoke -Install -Provision
+        $suite = & $adb -s $Serial shell am instrument -w -e class io.github.xrh0905.telesip.ui.DialerTest io.github.xrh0905.telesip.test/androidx.test.runner.AndroidJUnitRunner
+        $suite | Set-Content "$path/ui.log"
+        if (!($suite -match 'OK \([0-9]+ tests\)')) { throw "UI tests failed. See $path/ui.log" }
+        Invoke-LocalCase mwi
+        Invoke-LocalCase early '9002PP23W4#'
+        if (!(Select-String -Path $out -Pattern 'Expected sequence verified' -Quiet)) { throw 'Wrong RTP sequence' }
+        $stamp = Select-String -Path $out -Pattern 'RTP event 1 at (\d+)ms' | Select-Object -First 1
+        if ([int]$stamp.Matches[0].Groups[1].Value -lt 3900) { throw 'Post-dial sent early.' }
+        Invoke-LocalCase demand
+        Invoke-LocalCase two
+        Invoke-LocalCase swap '9003PW2'
+        if (@(Select-String -Path $out -Pattern 'isolated=True').Count -ne 2 -or
+            (Select-String -Path $out -Pattern 'isolated=False' -Quiet)) { throw 'Cross-dialog DTMF failure.' }
+        Invoke-LocalCase cancel '9000'
+        Invoke-LocalCase busy '9001'
+        Invoke-LocalCase stopDuringCall
+        Invoke-LocalCase restart
+        if ($Extended) {
+            Invoke-LocalCase holdRefused '9004'
+            Invoke-LocalCase holdInvalid '9005'
+            if (!(Select-String -Path $out -Pattern 'ACK after invalid answer' -Quiet)) { throw 'Invalid 2xx ACK missing.' }
+            Invoke-LocalCase bye '9006'
+            if (!(Select-String -Path $out -Pattern 'Duplicate 2xx acknowledged' -Quiet)) { throw 'Second ACK missing.' }
+            Invoke-LocalCase network
+            Invoke-LocalCase renew
+            $account.username='retry'
+            Invoke-LocalCase retryAfter -Provision
+            if (Select-String -Path $out -Pattern 'Retry-After violated' -Quiet) { throw 'Retry-After violated.' }
+            $account.username='resubscribe'
+            Invoke-LocalCase resubscribe -Provision
+            if (!(Select-String -Path $out -Pattern 'Resubscribed MWI' -Quiet)) { throw 'Subscription missing.' }
+        }
+        $account.username='inbound'
+        Invoke-LocalCase decline -Provision
+        Invoke-LocalCase incoming
+        if ($Extended) {
+            Invoke-LocalCase locked
+            Invoke-LocalCase recoveryIncoming
+        }
+        $account.username='denied'
+        Invoke-LocalCase reject -Provision
+        $account.username='lab'
+        $account.dtmf='info'
+        Invoke-LocalCase postdial '1000P23W4#' -Provision
+        if (@(Select-String -Path $out -Pattern '^INFO$').Count -ne 4) { throw 'Unexpected SIP INFO count' }
+        Invoke-LocalCase keypad
+        $lengths = @(Select-String -Path $out -Pattern '^INFO length (\d+)' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+        if ($lengths.Count -ne 9 -or ($lengths | Measure-Object -Minimum).Minimum -lt 80 -or $lengths[-1] -lt 800) {
+            throw 'Unexpected long or rapid SIP INFO events.'
+        }
+        if ($Extended) {
+            $account.transport = 'tcp'
+            $account.mwi = 'false'
+            Invoke-LocalCase bye -Provision
+            & ./tests/tls.ps1 -Serial $Serial -Sdk $Sdk
+            $account.transport = 'udp'
+            $account.mwi = 'true'
+            Invoke-LocalCase smoke -Provision
+        }
+        Write-Host "Local scenarios passed. See $path"
+    } finally {
+        if (!$server.HasExited) { Stop-Process -InputObject $server }
+    }
+} finally {
+    Pop-Location
+}

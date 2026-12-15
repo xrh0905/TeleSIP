@@ -1,0 +1,24 @@
+TeleSIP — native component notices
+
+This product includes software developed by the OpenSSL Project for use
+in the OpenSSL Toolkit. Copyright The OpenSSL Project Authors.
+OpenSSL 3.5.10
+https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
+Apache License 2.0 (openssl.txt)
+
+Baresip Foundation
+libre 4.14.0, modified for TeleSIP
+https://github.com/baresip/re/tree/7e18b65d09696a1b0418888d82be2e44e2917af6
+BSD 3-Clause (re.txt)
+libbaresip 4.14.0, modified for TeleSIP
+https://github.com/baresip/baresip/tree/96a5de241db5f6a57fab30e8b73f9f54bdf9be53
+BSD 3-Clause (baresip.txt)
+
+Opus 1.6.1
+https://opus-codec.org/
+BSD 3-Clause and patent notices (opus.txt)
+
+libg722 1.2.8
+https://github.com/sippy/libg722/tree/4c2e79c5cbcb5ee12a97a16002a073ac83396480
+Sippy Software, Carnegie Mellon University, Steve Underwood and contributors.
+See libg722.txt for BSD 2-Clause, CMU and public domain terms.
