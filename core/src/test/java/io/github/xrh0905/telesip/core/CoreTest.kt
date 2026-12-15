@@ -133,6 +133,17 @@ class CoreTest {
         assertFalse(Account.from(account.values() - "mwiPassive").mwiPassive)
     }
 
+    @Test fun tlsExceptionRequiresExplicitTlsAndNeverEnablesPassiveNotify() {
+        val strict = account.copy(transport = "tls")
+        assertFalse(Account.from(strict.values() - "ignoreTlsErrors").ignoreTlsErrors)
+        assertFalse(strict.ignoreTlsErrors)
+        val exception = strict.copy(ignoreTlsErrors = true, mwi = true)
+        assertNull(exception.validate())
+        assertEquals(exception, Account.from(exception.values()))
+        assertEquals("ignoreTlsErrors", exception.copy(transport = "auto").validate())
+        assertEquals("mwiPassive", exception.copy(mwiPassive = true).validate())
+    }
+
     @Test fun twoPausesAndWait() {
         val c = call("PP23W4#")
         c.progress()
@@ -285,6 +296,115 @@ class CoreTest {
         c.mediaReady()
         time.advance(2000)
         assertEquals("5", sink.digits())
+    }
+
+    @Test fun lostPathFreezesPostDialUntilNewPacketsArrive() {
+        val c = call("P5").apply { establish(); mediaReady() }
+        var offers = 0
+        val monitor = MediaRecovery(time, {}, { ++offers; true }, c::recovery) { fail("unexpected timeout") }
+        monitor.watch(c.monitorMedia)
+        time.advance(1000)
+        monitor.network(false)
+        c.mediaReady()
+        monitor.flow("32,54,0")
+        time.advance(3000)
+        assertEquals(0, offers)
+        monitor.network(true)
+        time.advance(400)
+        assertEquals(1, offers)
+        monitor.flow("51,61,1")
+        monitor.flow("60,70,1")
+        assertFalse(c.canSend)
+        monitor.result(200)
+        monitor.flow("81,90,2")
+        monitor.flow("90,90,2")
+        assertFalse(c.canSend)
+        time.advance(500)
+        monitor.flow("90,102,2")
+        assertTrue(c.canSend)
+        time.advance(999)
+        assertEquals("", sink.digits())
+        time.advance(1)
+        assertEquals("5", sink.digits())
+    }
+
+    @Test fun stalledReceiveNeedsProgressAfterAnswerAndEventuallyTimesOut() {
+        var offers = 0
+        var failures = 0
+        val changes = mutableListOf<Boolean>()
+        val monitor = MediaRecovery(time, {}, { ++offers; true }, { changes += it }, { failures++ })
+        monitor.watch(true)
+        repeat(60) {
+            time.advance(1000)
+            monitor.flow("$it,7,0")
+            monitor.result(200)
+            monitor.flow("-1,0,0")
+            monitor.flow("bad")
+        }
+        assertEquals(listOf(true), changes)
+        assertEquals(1, failures)
+        assertTrue(offers in 2..5)
+        time.advance(60_000)
+        assertEquals(1, failures)
+    }
+
+    @Test fun sparseSilentRtpWithReportsDoesNotInterruptACall() {
+        val monitor = MediaRecovery(time, {}, { fail("unexpected negotiation"); false },
+            { fail("unexpected recovery") }, { fail("unexpected timeout") })
+        monitor.watch(true)
+        repeat(180) {
+            time.advance(1000)
+            monitor.flow("$it,${it / 12},${it / 5}")
+        }
+        assertFalse(monitor.recovering)
+    }
+
+    @Test fun controlReportsCannotHideBlockedAudioOrConfirmRecovery() {
+        var offers = 0
+        val monitor = MediaRecovery(time, {}, { ++offers; true }, {}, { fail("unexpected timeout") })
+        monitor.watch(true)
+        repeat(20) {
+            time.advance(1000)
+            monitor.flow("$it,20,${it / 3}")
+            monitor.result(200)
+        }
+        assertTrue(offers > 0)
+        assertTrue(monitor.recovering)
+        monitor.flow("101,21,9")
+        monitor.flow("103,23,9")
+        assertFalse(monitor.recovering)
+    }
+
+    @Test fun heldCallDefersRecoveryAndCanReuseResumeOffer() {
+        var offers = 0
+        val monitor = MediaRecovery(time, {}, { ++offers; true }, {}, { fail("held call expired") })
+        monitor.watch(true)
+        monitor.watch(false)
+        monitor.network(false)
+        time.advance(60_000)
+        monitor.network(true)
+        time.advance(60_000)
+        monitor.watch(true, resumed = true)
+        monitor.flow("1,2,3")
+        time.advance(500)
+        monitor.flow("3,4,3")
+        assertFalse(monitor.recovering)
+        assertEquals(0, offers)
+        monitor.close()
+        monitor.network(true)
+        time.advance(100_000)
+        assertEquals(0, offers)
+    }
+
+    @Test fun repeatedNetworkCallbacksDoNotExtendTimeout() {
+        var failures = 0
+        val monitor = MediaRecovery(time, {}, { true }, {}, { failures++ })
+        monitor.watch(true)
+        repeat(460) {
+            monitor.network(it % 2 == 0)
+            time.advance(100)
+        }
+        assertEquals(1, failures)
     }
 
     @Test fun serverDelayAndAuthFailure() {

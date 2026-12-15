@@ -8,16 +8,16 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
-$src = "$root/build/native/source"
+$src = "$root/build/native/prefix/x86_64/include"
 $outDir = "$root/build/pcm-test"
-if (!(Test-Path "$src/re/include/re.h") -or !(Test-Path "$src/baresip/include/baresip.h")) {
+if (!(Test-Path "$src/re/re.h") -or !(Test-Path "$src/baresip.h")) {
     throw 'Run native/build.ps1 first to prepare the pinned re and baresip headers.'
 }
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-$flags = @('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-DRELEASE',
-    '-DHAVE_ATOMIC', '-DHAVE_INTTYPES_H', '-isystem', "$src/re/include",
-    '-isystem', "$src/baresip/include")
+$flags = @('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-DRELEASE', '-DTS_TEST_PCM',
+    '-DHAVE_ATOMIC', '-DHAVE_INTTYPES_H', '-isystem', "$src/re",
+    '-isystem', "$src")
 $binary = "$outDir/pcm-test"
 if ($IsWindows) {
     if (!$Sdk) { throw 'Set ANDROID_HOME or pass -Sdk.' }

@@ -16,7 +16,8 @@ import java.text.NumberFormat
 
 /** The notification contains no contact, address, tone, or SIP identifier. */
 internal data class CallDetail(
-    val phase: CallPhase, val localHold: Boolean, val remoteHold: Boolean, val quality: VoiceQuality?
+    val phase: CallPhase, val localHold: Boolean, val remoteHold: Boolean, val quality: VoiceQuality?,
+    val reconnecting: Boolean
 )
 
 internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notification): Notification {
@@ -28,6 +29,7 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
         val state = when {
             call.localHold -> R.string.media_held
             call.remoteHold -> R.string.media_remote_hold
+            call.reconnecting -> R.string.media_reconnecting
             call.phase == CallPhase.ACTIVE -> R.string.media_active
             call.phase == CallPhase.EARLY_MEDIA -> R.string.media_early
             call.phase == CallPhase.ANSWERING -> R.string.media_answer
@@ -43,7 +45,7 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
         val prefix = if (calls.size == 1) label else getString(R.string.media_index, i + 1, label)
         val q = call.quality
         when {
-            call.phase != CallPhase.ACTIVE || call.localHold || call.remoteHold -> prefix
+            call.phase != CallPhase.ACTIVE || call.localHold || call.remoteHold || call.reconnecting -> prefix
             else -> prefix + "\n" + getString(R.string.media_metrics, loss(q?.receiveLoss), loss(q?.sendLoss),
                 time(q?.roundTripMs), time(q?.receiveJitterMs), time(q?.sendJitterMs))
         }
@@ -59,6 +61,7 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
         .setContentIntent(open)
         .setVisibility(Notification.VISIBILITY_PRIVATE)
         .setPublicVersion(publicNotice)
+        .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
         .setCategory(Notification.CATEGORY_SERVICE)

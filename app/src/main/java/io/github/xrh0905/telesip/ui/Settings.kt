@@ -131,6 +131,7 @@ internal fun SettingsPage(
                             Text(stringResource(R.string.edit_account))
                         }
                     }
+                    if (account.ignoreTlsErrors) TlsWarning()
                     if (state.calls > 0) Detail(stringResource(R.string.edit_after_call))
                     HorizontalDivider(color = colors.outlineVariant)
                     Status(R.string.phone_account, stringResource(lineLabel(state.line)), state.line == LineStatus.ENABLED)
@@ -274,6 +275,15 @@ internal fun SettingsPage(
             }
         }
     }
+}
+
+@Composable
+internal fun TlsWarning() {
+    Text(
+        stringResource(R.string.tls_verification_off),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 @Composable

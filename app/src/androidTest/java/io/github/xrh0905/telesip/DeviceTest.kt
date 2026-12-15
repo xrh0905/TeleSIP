@@ -1,6 +1,10 @@
 package io.github.xrh0905.telesip
 
 import android.content.Intent
+import android.app.Notification
+import android.app.NotificationManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -8,8 +12,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.xrh0905.telesip.core.Account
 import io.github.xrh0905.telesip.core.RegistrationState
+import io.github.xrh0905.telesip.core.VoiceQuality
 import io.github.xrh0905.telesip.engine.SipCommand
 import io.github.xrh0905.telesip.platform.AccountStore
+import io.github.xrh0905.telesip.platform.CallSource
+import io.github.xrh0905.telesip.platform.SimActivity
+import io.github.xrh0905.telesip.platform.SimMonitor
+import io.github.xrh0905.telesip.platform.readRecents
 import io.github.xrh0905.telesip.ui.MainActivity
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -34,6 +43,7 @@ class DeviceTest {
     private val failures = CopyOnWriteArrayList<Int>()
     private val expiry = CopyOnWriteArrayList<Int>()
     private val registrationTimes = CopyOnWriteArrayList<Long>()
+    private val recoveredOffers = CopyOnWriteArrayList<String>()
 
     private fun main(action: () -> Unit) { inst.runOnMainSync(action) }
 
@@ -54,6 +64,7 @@ class DeviceTest {
                 events += name to id
                 if (name == "byeResult") byeResults += code
                 if (name == "closed") closed += code
+                if (name == "recovery" && code in 200..299) recoveredOffers += id
                 if (name == "registered") {
                     registrationTimes += SystemClock.elapsedRealtime()
                     expiry += code
@@ -68,6 +79,49 @@ class DeviceTest {
     @Test fun openDialer() {
         launch()
         assertNotNull(controller.state.value)
+    }
+
+    @Test fun restrictedHistory() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("system") == "yes" && Build.HARDWARE in listOf("ranchu", "goldfish"))
+        val page = runBlocking { readRecents(app, 50) }
+        assertTrue(page.unavailable)
+        assertTrue(page.calls.isEmpty())
+    }
+
+    @Test fun cellularHistory() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("system") == "yes" && Build.HARDWARE in listOf("ranchu", "goldfish"))
+        launch()
+        val history = runBlocking { readRecents(app, 60) }
+        assertFalse("Call log provider unavailable", history.unavailable)
+        assertTrue("TeleSIP call not present", history.calls.any { it.source == CallSource.TELESIP })
+        val changes = CopyOnWriteArrayList<SimActivity>()
+        lateinit var monitor: SimMonitor
+        val marker = File(app.filesDir, "test-sim-ready")
+        main { monitor = SimMonitor(app) { changes += it }.also { it.visible(true) } }
+        try {
+            await("virtual cellular subscription") { changes.lastOrNull() == SimActivity.IDLE }
+            marker.writeText("idle")
+            await("virtual incoming SIM", 50) { SimActivity.RINGING in changes }
+            // Telephony starts ringing before Telecom finishes screening the incoming call.
+            val telecom = checkNotNull(app.getSystemService(android.telecom.TelecomManager::class.java))
+            await("SIM visible to Telecom") { telecom.isInCall }
+            shell("input keyevent KEYCODE_CALL")
+            await("virtual SIM answered", 25) { SimActivity.OFFHOOK in changes }
+            marker.writeText("connected")
+            await("virtual SIM idle", 30) { changes.lastOrNull() == SimActivity.IDLE }
+            await("both system and app history sources") {
+                val recent = runBlocking { readRecents(app, 50) }
+                recent.calls.any { it.source == CallSource.SIM } && recent.calls.any { it.source == CallSource.TELESIP }
+            }
+            val page = runBlocking { readRecents(app, 1) }
+            assertEquals(1, page.calls.size)
+            assertTrue(page.more)
+        } finally {
+            marker.delete()
+            main { monitor.visible(false) }
+        }
     }
 
     @Test fun configureEmulator() {
@@ -94,6 +148,108 @@ class DeviceTest {
             .use { it.readBytes() }
     }
 
+    private fun onTransport(transport: Int): Boolean {
+        val cm = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+        return cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(transport) == true
+    }
+
+    private fun enableWifi() {
+        shell("svc wifi enable")
+        if (!onTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            shell("cmd wifi connect-network AndroidWifi open")
+        }
+        await("AndroidWifi as default network", 35) { onTransport(NetworkCapabilities.TRANSPORT_WIFI) }
+    }
+
+    private fun counters(id: String): List<Long> {
+        val before = statistics.size
+        main { assertTrue(controller.send(SipCommand.Stats(id))) }
+        await("packet snapshot", 4) { statistics.size > before }
+        return statistics.last().also { assertEquals(6, it.size) }
+    }
+
+    private fun assertAudio(id: String) {
+        // Both samples must be taken on the new path. Initial media cannot mask a stalled call.
+        val start = counters(id)
+        SystemClock.sleep(1200)
+        val end = counters(id)
+        val delta = listOf(0, 1, 5).map { end[it] - start[it] }
+        assertTrue("Expected fresh TX, RX and decoded audio, got $delta", delta.all { it >= 12 })
+        Log.i("TeleSIP.Test", "Audio verified tx/rx/nonSilent=$delta")
+    }
+
+    private fun changeNetwork(id: String, change: () -> Unit) {
+        val count = recoveredOffers.count { it == id }
+        val restored = events.count { it == ("reconnected" to id) }
+        val start = SystemClock.elapsedRealtime()
+        change()
+        await("successful in-dialog re-INVITE", 28) { recoveredOffers.count { it == id } > count }
+        await("audio recovery", 16) {
+            events.count { it == ("reconnected" to id) } > restored &&
+                !state.reconnecting && state.registration == RegistrationState.REGISTERED
+        }
+        Log.i("TeleSIP.Test", "Recovered in " + (SystemClock.elapsedRealtime() - start) + "ms")
+        assertAudio(id)
+        assertFalse("Unexpected call release", "closed" to id in events)
+    }
+
+    private fun switchToMobile() {
+        shell("svc wifi disable")
+        await("default mobile network", 25) { onTransport(NetworkCapabilities.TRANSPORT_CELLULAR) }
+    }
+
+    private fun verifyHandover(id: String, scenario: String, target: String) {
+        val heldPeer = scenario == "heldHandover"
+        assertAudio(id)
+        if (scenario == "rapidHandover") {
+            switchToMobile()
+            await("first unanswered re-INVITE") { "recovery" to id in events }
+            SystemClock.sleep(800)
+            assertTrue(state.reconnecting)
+            assertFalse(id in recoveredOffers)
+            changeNetwork(id, ::enableWifi)
+            assertAudio(id)
+        } else if (heldPeer) {
+            main { checkNotNull(controller.calls.connection(id)).onHold() }
+            await("first held") { "held" to id in events }
+            main { assertTrue(controller.dial(target)) }
+            await("second established") { events.count { it.first == "established" } == 2 }
+            val second = events.last { it.first == "established" }.second
+            await("second ready") { "mediaReady" to second in events }
+            assertAudio(second)
+            changeNetwork(second, ::switchToMobile)
+            main {
+                assertEquals(android.telecom.Connection.STATE_HOLDING, controller.calls.connection(id)?.state)
+                checkNotNull(controller.calls.connection(second)).onDisconnect()
+            }
+            await("second released") { state.calls == 1 && "closed" to second in events }
+            main { checkNotNull(controller.calls.connection(id)).onUnhold() }
+            await("first reconnected", 30) { "resumed" to id in events && "reconnected" to id in events }
+            assertAudio(id)
+        } else {
+            changeNetwork(id, ::switchToMobile)
+            changeNetwork(id, ::enableWifi)
+            changeNetwork(id) {
+                shell("svc data disable")
+                shell("svc wifi disable")
+                await("temporary outage") { !state.network && state.reconnecting }
+                SystemClock.sleep(4200)
+                main {
+                    val hint = controller.calls.connection(id)?.statusHints?.label
+                    assertEquals(app.getString(R.string.media_reconnecting), hint)
+                }
+                assertEquals(1, state.calls)
+                enableWifi()
+                shell("svc data enable")
+            }
+        }
+        main { checkNotNull(controller.calls.connection(id)).onDisconnect() }
+        val total = if (heldPeer) 2 else 1
+        await("BYE confirmed on new network") { state.calls == 0 && byeResults.size == total }
+        assertEquals(total, events.count { it.first == "established" })
+        assertTrue(byeResults.all { it in 200..299 })
+    }
+
     @Test fun live() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("live") == "yes" && Build.HARDWARE in listOf("ranchu", "goldfish"))
@@ -102,7 +258,12 @@ class DeviceTest {
         launch()
         assertEquals(LineStatus.ENABLED, state.line)
         val test = args.getString("scenario", "register")
+        val handover = test in setOf("handover", "heldHandover", "rapidHandover")
         try {
+            if (handover) {
+                shell("svc data enable")
+                enableWifi()
+            }
             if (test == "demand") {
                 assertFalse(state.running)
                 main { assertTrue(controller.dial(target)) }
@@ -183,6 +344,13 @@ class DeviceTest {
                 assertNull(state.mwiError)
                 return
             }
+            if (test == "mwiRefresh") {
+                await("initial subscription") { state.voicemail.count == 3 }
+                await("renewal after Digest challenge", 30) { state.voicemail.count == 5 }
+                assertFalse(events.any { it.first == "mwiClosed" })
+                assertEquals(1, expiry.size)
+                return
+            }
             if (test == "resubscribe") {
                 await("subscription terminated", 20) { events.any { it.first == "mwiClosed" } }
                 await("independent resubscription", 80) {
@@ -225,6 +393,61 @@ class DeviceTest {
             assertTrue("Call ended before answer: $closed", events.any { it.first == "established" })
             val id = events.first { it.first == "established" }.second
             await("media", 15) { events.any { it.first == "mediaReady" && it.second == id } }
+            if (handover) {
+                verifyHandover(id, test, target)
+                return
+            }
+            if (test == "dropout" || test == "noMedia") {
+                assertAudio(id)
+                await("stalled RTP detected", 28) { "reconnecting" to id in events }
+                await("recovery offer") { id in recoveredOffers }
+                if (test == "noMedia") {
+                    await("bounded disconnect", 55) { state.calls == 0 && byeResults.isNotEmpty() }
+                    assertFalse("reconnected" to id in events)
+                    assertEquals(200, byeResults.last())
+                    return
+                }
+                await("recovered RTP") { "reconnected" to id in events && !state.reconnecting }
+                assertAudio(id)
+                assertEquals(1, events.count { it.first == "established" })
+            }
+            if (test == "quality") {
+                var metrics: VoiceQuality? = null
+                await("matching RTCP and RTP metrics", 35) {
+                    main { metrics = controller.calls.details(false).singleOrNull()?.quality }
+                    metrics?.let { it.roundTripMs != null && it.sendLoss == 1250 && it.sendJitterMs == 5 } == true
+                }
+                val report = checkNotNull(metrics)
+                assertEquals("PCMU", report.codec)
+                assertEquals(8000, report.clockRateHz)
+                assertTrue("Expected simulated packet loss", (report.receiveLoss ?: -1) in 250..1000)
+                val notices = checkNotNull(app.getSystemService(NotificationManager::class.java))
+                var active: Notification? = null
+                val loss = java.text.NumberFormat.getPercentInstance().apply { maximumFractionDigits = 2 }.format(0.125)
+                await("RTCP notification") {
+                    active = notices.activeNotifications.firstOrNull { it.id == 702 }?.notification
+                    active?.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.contains(loss) == true
+                }
+                val notification = checkNotNull(active)
+                val detail = notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
+                assertTrue(detail.contains("PCMU"))
+                assertTrue(detail.contains(loss))
+                assertFalse(detail.contains(target))
+                assertNotNull(notification.publicVersion)
+                assertNull(notification.publicVersion.extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
+                Log.i("TeleSIP.Test", "Matched RTCP feedback, received loss and private notification")
+            }
+            if (test == "rtpClock") {
+                SystemClock.sleep(500)
+                fun pulse(duration: Long) {
+                    main { checkNotNull(controller.calls.connection(id)).onPlayDtmfTone('8') }
+                    SystemClock.sleep(duration)
+                    main { checkNotNull(controller.calls.connection(id)).onStopDtmfTone() }
+                }
+                pulse(120)
+                SystemClock.sleep(650)
+                pulse(2050)
+            }
             if (test in setOf("holdRefused", "holdInvalid")) {
                 main { checkNotNull(controller.calls.connection(id)).onHold() }
                 await("hold failed") { "error" to id in events || "closed" to id in events }
@@ -306,15 +529,13 @@ class DeviceTest {
                 main { checkNotNull(controller.calls.connection(id)).onStopDtmfTone() }
             }
             SystemClock.sleep(4000)
-            main { assertTrue(controller.send(SipCommand.Stats(id))) }
-            await("media counters") { statistics.isNotEmpty() }
-            val counts = statistics.first()
+            val counts = counters(id)
             assertTrue("RTP in both directions", counts.size >= 2 && counts[0] > 0 && counts[1] > 0)
             if (test == "audio" || test == "echo") assertTrue("Non-silent decoded frames", counts.last() > 0)
             if (test == "echo") assertTrue("Encoded non-silent frames", counts[4] > 0)
             shell("input keyevent KEYCODE_ENDCALL")
             await("disconnect") { state.calls == 0 }
-            if (test in setOf("bye", "demand", "echo")) {
+            if (test in setOf("bye", "demand", "echo", "dropout")) {
                 await("BYE response") { byeResults.isNotEmpty() }
                 assertTrue("BYE failed: $byeResults", byeResults.any { it in 200..299 })
             }
@@ -323,6 +544,10 @@ class DeviceTest {
                 assertFalse(state.standby || state.running)
             }
         } finally {
+            if (handover) {
+                shell("svc data enable")
+                shell("svc wifi enable")
+            }
             if (test == "locked") shell("input keyevent KEYCODE_WAKEUP")
             if (state.calls > 0) shell("input keyevent KEYCODE_ENDCALL")
             main { controller.setStandby(false) }

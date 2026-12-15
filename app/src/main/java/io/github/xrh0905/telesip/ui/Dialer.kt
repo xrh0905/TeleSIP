@@ -322,6 +322,7 @@ private fun LineCard(state: PhoneState, action: () -> Unit) {
                 Text(
                     when {
                         account == null -> stringResource(R.string.connect_provider)
+                        state.reconnecting -> stringResource(R.string.media_reconnecting)
                         state.line != LineStatus.ENABLED -> stringResource(lineLabel(state.line))
                         !state.network -> stringResource(R.string.no_network)
                         state.standby && !state.running -> stringResource(R.string.standby_stopped)
@@ -332,6 +333,7 @@ private fun LineCard(state: PhoneState, action: () -> Unit) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = tint,
                 )
+                if (account?.ignoreTlsErrors == true) TlsWarning()
             }
             Glyph(R.drawable.ic_next, size = 18.dp, tint = tint)
         }

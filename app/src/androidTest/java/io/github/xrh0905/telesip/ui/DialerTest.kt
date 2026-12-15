@@ -22,6 +22,8 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -38,6 +40,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextRange
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -577,5 +580,80 @@ class DialerTest {
             assertEquals("", saved?.mwiTarget)
             assertEquals("8000", saved?.voicemail)
         }
+    }
+
+    @Test fun unverifiedTlsRequiresConfirmationAndDisablesOnlyPassiveVoicemail() {
+        val account = checkNotNull(phone.account).copy(transport = "tls", mwiPassive = true)
+        phone = phone.copy(account = account)
+        session.edit(account)
+        render()
+        val toggle = text(R.string.ignore_tls_errors)
+        toggle.performScrollTo().assertIsOff().performClick()
+        text(R.string.ignore_tls_title).assertIsDisplayed()
+        text(R.string.ignore_tls_risk).assertExists()
+        text(R.string.ignore_tls_subscription).assertExists()
+        dialogAction(R.string.cancel).performClick()
+        toggle.assertIsOff()
+        compose.runOnIdle { assertTrue(session.draft.mwiPassive && !session.draft.ignoreTlsErrors) }
+        toggle.performClick()
+        dialogAction(R.string.ignore_tls_confirm).performClick()
+        toggle.assertIsOn()
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText(label(R.string.voicemail)))
+        text(R.string.voicemail).performClick()
+        list.performScrollToNode(hasText(label(R.string.mwi_passive)))
+        text(R.string.mwi_passive).assertIsOff().assertIsNotEnabled()
+        list.performScrollToNode(hasText(label(R.string.mwi_target)))
+        compose.onNode(hasText(label(R.string.mwi_target)) and hasSetTextAction()).performTextInput("box42")
+        text(R.string.save).performClick()
+        compose.runOnIdle {
+            val result = checkNotNull(saved)
+            assertTrue(result.ignoreTlsErrors && result.mwi && !result.mwiPassive)
+            assertEquals("box42", result.mwiTarget)
+        }
+    }
+
+    @Test fun savedTlsExceptionIsVisibleAndCanBeRemovedImmediately() {
+        phone = phone.copy(account = checkNotNull(phone.account).copy(transport = "tls", ignoreTlsErrors = true))
+        render()
+        text(R.string.tls_verification_off).assertIsDisplayed()
+        action(R.string.settings).performClick()
+        text(R.string.tls_verification_off).performScrollTo().assertIsDisplayed()
+        text(R.string.edit_account).performScrollTo().performClick()
+        text(R.string.ignore_tls_errors).performScrollTo().assertIsOn().performClick()
+        text(R.string.ignore_tls_title).assertDoesNotExist()
+        text(R.string.verify_tls).assertExists()
+        text(R.string.save).performClick()
+        compose.runOnIdle { assertTrue(saved?.ignoreTlsErrors == false) }
+    }
+
+    @Test fun editingAnySipEndpointFieldRevokesTheTlsException() {
+        val account = checkNotNull(phone.account).copy(transport = "tls", ignoreTlsErrors = true)
+        phone = phone.copy(account = account)
+        session.edit(account)
+        render()
+        fun verifyEdit(field: Int, value: String) {
+            compose.runOnIdle { assertTrue(session.draft.ignoreTlsErrors) }
+            compose.onNode(hasText(label(field)) and hasSetTextAction()).performScrollTo().performTextReplacement(value)
+            compose.runOnIdle {
+                assertTrue(!session.draft.ignoreTlsErrors)
+                session.draft = account
+            }
+        }
+        verifyEdit(R.string.server, "other.invalid")
+        verifyEdit(R.string.port, "5091")
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText(label(R.string.routing)))
+        text(R.string.routing).performClick()
+        verifyEdit(R.string.proxy, "sips:proxy.invalid")
+        verifyEdit(R.string.route, "sips:edge.invalid;lr")
+        list.performScrollToIndex(0)
+        text(R.string.transport).performScrollTo().performClick()
+        compose.onNodeWithText("TCP").performClick()
+        text(R.string.ignore_tls_errors).assertDoesNotExist()
+        compose.runOnIdle { assertTrue(!session.draft.ignoreTlsErrors) }
+        text(R.string.transport).performScrollTo().performClick()
+        compose.onNodeWithText("TLS").performClick()
+        text(R.string.ignore_tls_errors).performScrollTo().assertIsOff()
     }
 }

@@ -22,6 +22,8 @@ sealed class SipCommand(val name: String, val id: String = "", val value: String
     class Digit(id: String, key: Char?) : SipCommand("digit", id, key?.toString().orEmpty())
     class Stats(id: String) : SipCommand("stats", id)
     class Quality(id: String) : SipCommand("quality", id)
+    class Flow(id: String) : SipCommand("flow", id)
+    class Recover(id: String) : SipCommand("recover", id)
 }
 
 private fun bit(flag: Boolean) = if (flag) "1" else "0"
@@ -54,6 +56,8 @@ enum class Signal(val wire: String) {
     DTMF("dtmf"),
     STATS("stats"),
     QUALITY("quality"),
+    FLOW("flow"),
+    RECOVERY("recovery"),
     CLOSED("closed");
 
     companion object {

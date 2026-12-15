@@ -8,6 +8,7 @@ import io.github.xrh0905.telesip.engine.SipEngine
 import io.github.xrh0905.telesip.engine.SipEvent
 import io.github.xrh0905.telesip.engine.SipCommand
 import io.github.xrh0905.telesip.engine.Signal
+import io.github.xrh0905.telesip.platform.NetworkLink
 import io.github.xrh0905.telesip.platform.TrustRoots
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -18,8 +19,9 @@ internal class Registration(private val owner: PhoneController, private val engi
     private enum class Phase { IDLE, PREPARING, STARTING, RUNNING, STOPPING }
     private val roots = TrustRoots(owner.app)
     private var phase = Phase.IDLE
-    private var link = ""
-    private var activeLink = ""
+    private var network = NetworkLink()
+    private val link get() = network.description
+    private var activeLink = NetworkLink()
     private var retryOnReconnect = false
     private var retryNotBefore = 0L
     private var wanted = false
@@ -42,19 +44,20 @@ internal class Registration(private val owner: PhoneController, private val engi
             voicemail = if (registration == RegistrationState.REGISTERED) state.voicemail else VoicemailState())
     }
 
-    fun network(value: String) {
-        if (value == link) return
-        link = value
+    fun network(value: NetworkLink) {
+        if (value == network) return
+        network = value
         owner.current = state.copy(network = link.isNotEmpty())
         if (!state.loaded) return
-        if (phase == Phase.RUNNING && activeLink != link) {
-            activeLink = link
+        if (phase == Phase.RUNNING && activeLink != network) {
+            activeLink = network
             val pendingRetry = handler.hasCallbacks(retryTask) || retryOnReconnect
             if (subscribed && !blocked) {
                 clearTimers()
                 if (link.isNotEmpty() && !pendingRetry) connecting()
             }
             owner.send(SipCommand.Network(link))
+            owner.calls.networkChanged(link.isNotEmpty())
             if (subscribed && !blocked && pendingRetry) {
                 retryOnReconnect = link.isEmpty()
                 if (!retryOnReconnect) {
@@ -146,7 +149,7 @@ internal class Registration(private val owner: PhoneController, private val engi
                 phase = Phase.IDLE
                 return@launch
             }
-            activeLink = link
+            activeLink = network
             val fields = account.values() - setOf("voicemail", "playRemoteTones") +
                 mapOf("caFile" to (ca ?: ""), "network" to link)
             val arguments = fields.map { (key, value) -> "$key=$value" }.toTypedArray()
@@ -220,8 +223,8 @@ internal class Registration(private val owner: PhoneController, private val engi
             Signal.READY -> {
                 if (phase == Phase.STARTING) {
                     phase = Phase.RUNNING
-                    if (activeLink != link) {
-                        activeLink = link
+                    if (activeLink != network) {
+                        activeLink = network
                         owner.send(SipCommand.Network(link))
                     }
                 }

@@ -59,6 +59,28 @@ try {
             if (!(Select-String -Path $out -Pattern 'ACK after invalid answer' -Quiet)) { throw 'Invalid 2xx ACK missing.' }
             Invoke-LocalCase bye '9006'
             if (!(Select-String -Path $out -Pattern 'Duplicate 2xx acknowledged' -Quiet)) { throw 'Second ACK missing.' }
+            Invoke-LocalCase quality '9007'
+            if (!(Select-String -Path $out -Pattern '^PASS RTCP RR PCMU/8000$' -Quiet)) { throw 'RTCP report missing.' }
+            $account.codecs = 'opus'
+            Invoke-LocalCase rtpClock '9008' -Provision
+            Invoke-LocalCase rtpClock '9009'
+            foreach ($rate in 8000,48000) {
+                if (!(Select-String -Path $out -Pattern "^PASS RFC4733 Opus/48000 telephone-event/$rate$" -Quiet)) { throw "DTMF clock $rate failed." }
+            }
+            $account.codecs = 'PCMU'
+            Invoke-LocalCase smoke -Provision
+            Invoke-LocalCase handover '9010'
+            if (@(Select-String -Path $out -Pattern '^NET 9010 reINVITE hold=false .*sdpPortChanged=true').Count -lt 3) {
+                throw 'Expected three separate media port changes on handover.'
+            }
+            Invoke-LocalCase heldHandover '9010'
+            Invoke-LocalCase rapidHandover '9013'
+            if (!(Select-String -Path $out -Pattern '^PASS late reINVITE ACK$' -Quiet)) { throw 'Late answer did not receive ACK.' }
+            Invoke-LocalCase dropout '9011'
+            if (!(Select-String -Path $out -Pattern '^NET 9011 RTP dropped$' -Quiet) -or
+                !(Select-String -Path $out -Pattern '^NET 9011 RTP resumed$' -Quiet)) { throw 'RTP dropout was not recovered.' }
+            Invoke-LocalCase noMedia '9012'
+            if (!(Select-String -Path $out -Pattern '^NET 9012 RTP dropped$' -Quiet)) { throw 'Missing permanent media failure.' }
             Invoke-LocalCase network
             Invoke-LocalCase renew
             $account.username='retry'
@@ -67,6 +89,11 @@ try {
             $account.username='resubscribe'
             Invoke-LocalCase resubscribe -Provision
             if (!(Select-String -Path $out -Pattern 'Resubscribed MWI' -Quiet)) { throw 'Subscription missing.' }
+            $account.username='mwirenew'
+            $account.password='fixture'
+            Invoke-LocalCase mwiRefresh -Provision
+            if (!(Select-String -Path $out -Pattern '^PASS MWI in-dialog Digest count=5$' -Quiet)) { throw 'Subscription refresh failed.' }
+            $account.Remove('password')
         }
         $account.username='inbound'
         Invoke-LocalCase decline -Provision
@@ -90,7 +117,8 @@ try {
             $account.transport = 'tcp'
             $account.mwi = 'false'
             Invoke-LocalCase bye -Provision
-            & ./tests/tls.ps1 -Serial $Serial -Sdk $Sdk
+            & ./tests/tls.ps1 -Serial $Serial -Sdk $Sdk -VerifyException
+            & ./tests/secure.ps1 -Serial $Serial -Sdk $Sdk
             $account.transport = 'udp'
             $account.mwi = 'true'
             Invoke-LocalCase smoke -Provision

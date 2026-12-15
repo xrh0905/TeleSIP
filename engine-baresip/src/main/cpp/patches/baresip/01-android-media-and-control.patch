@@ -1,14 +1,17 @@
 diff --git a/include/baresip.h b/include/baresip.h
-index d561ef6..c971752 100644
+index d561ef6..8d64d6c 100644
 --- a/include/baresip.h
 +++ b/include/baresip.h
-@@ -238,11 +238,15 @@ void call_hangupf(struct call *call, uint16_t scode, const char *reason,
+@@ -238,11 +238,18 @@ void call_hangupf(struct call *call, uint16_t scode, const char *reason,
  int  call_set_close_headers(struct call *call, const char *fmt, ...);
  int  call_modify(struct call *call);
  int  call_hold(struct call *call, bool hold);
 +int  call_request_hold(struct call *call, bool hold, sip_resp_h *handler,
 +		       void *arg);
 +int  call_restore_hold(struct call *call, bool hold);
++int  call_recover_audio(struct call *call, bool resume, sip_resp_h *handler,
++		       void *arg);
++void call_cancel_recovery(struct call *call);
  void call_set_audio_ldir(struct call *call, enum sdp_dir dir);
  void call_set_video_ldir(struct call *call, enum sdp_dir dir);
  int  call_set_video_dir(struct call *call, enum sdp_dir dir);
@@ -18,7 +21,7 @@ index d561ef6..c971752 100644
  bool call_has_audio(const struct call *call);
  bool call_has_video(const struct call *call);
  bool call_early_video_available(const struct call *call);
-@@ -938,6 +942,8 @@ enum bevent_ev {
+@@ -938,6 +945,8 @@ enum bevent_ev {
  	BEVENT_CUSTOM,
  	BEVENT_SIPSESS_CONN,
  	BEVENT_SIPSESS_FAILED,
@@ -27,7 +30,7 @@ index d561ef6..c971752 100644
  
  	BEVENT_MAX,
  };
-@@ -1467,6 +1473,8 @@ uint64_t audio_jb_current_value(const struct audio *au);
+@@ -1467,6 +1476,8 @@ uint64_t audio_jb_current_value(const struct audio *au);
  int  audio_set_bitrate(struct audio *au, uint32_t bitrate);
  bool audio_rxaubuf_started(const struct audio *au);
  int  audio_update(struct audio *a);
@@ -36,12 +39,14 @@ index d561ef6..c971752 100644
  int  audio_start_source(struct audio *a, struct list *ausrcl,
  			struct list *aufiltl);
  void audio_stop(struct audio *a);
-@@ -1549,6 +1557,8 @@ typedef void (stream_error_h)(struct stream *strm, int err, void *arg);
+@@ -1549,6 +1560,10 @@ typedef void (stream_error_h)(struct stream *strm, int err, void *arg);
  
  int stream_update(struct stream *s);
  const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm);
 +struct rtcp_quality;
 +void stream_quality(const struct stream *strm, struct rtcp_quality *out);
++void stream_flow(const struct stream *strm, uint32_t *tx, uint32_t *rx,
++		 uint32_t *reports);
  int stream_jbuf_stats(const struct stream *strm, struct jbuf_stat *s);
  struct sdp_media *stream_sdpmedia(const struct stream *s);
  uint32_t stream_metric_get_tx_n_packets(const struct stream *strm);
@@ -673,18 +678,58 @@ index 9e05045..600d6a9 100644
  	case BEVENT_SHUTDOWN:             return "SHUTDOWN";
  	case BEVENT_EXIT:                 return "EXIT";
 diff --git a/src/call.c b/src/call.c
-index ade78b0..d6cecf6 100644
+index ade78b0..3f06be6 100644
 --- a/src/call.c
 +++ b/src/call.c
-@@ -92,7 +92,6 @@ struct call {
+@@ -67,6 +67,11 @@ struct call {
+ 	bool progr_queued;        /**< True if a progress response is queued*/
+ 	struct mnat_sess *mnats;  /**< Media NAT session                    */
+ 	bool mnat_wait;           /**< Waiting for MNAT to establish        */
++	sip_resp_h *recoveryh;
++	void *recovery_arg;
++	bool gathering;
++	bool resume_on_recovery;
++	bool discard_gather;
+ 	struct menc_sess *mencs;  /**< Media encryption session state       */
+ 	int af;                   /**< Preferred Address Family             */
+ 	uint16_t scode;           /**< Termination status code              */
+@@ -92,7 +97,8 @@ struct call {
  
  
  static int send_invite(struct call *call);
 -static int send_dtmf_info(struct call *call, char key);
++static int recovery_offer(struct call *call);
++static void recovery_response(int err, const struct sip_msg *msg, void *arg);
  static struct call *call_find_replaces(const struct list *calls,
  				       const struct pl *hdr);
  
-@@ -267,7 +266,9 @@ static int call_apply_sdp(struct call *call)
+@@ -208,6 +214,25 @@ static void mnat_handler(int err, uint16_t scode, const char *reason,
+ 	struct call *call = arg;
+ 	MAGIC_CHECK(call);
+ 
++	if (call->discard_gather)
++		return;
++	if (call->recoveryh) {
++		/* Only the first completion belongs to candidate gathering.
++		 * ICE may later request an additional target refresh. */
++		if (!call->gathering)
++			return;
++		call->gathering = false;
++		if (!err && scode)
++			err = EPROTO;
++		if (!err)
++			err = recovery_offer(call);
++		if (err) {
++			call->discard_gather = true;
++			recovery_response(err, NULL, call);
++		}
++		return;
++	}
++
+ 	if (err) {
+ 		warning("call: medianat '%s' failed: %m\n",
+ 			call->acc->mnatid, err);
+@@ -267,7 +292,9 @@ static int call_apply_sdp(struct call *call)
  	FOREACH_STREAM {
  		struct stream *strm = le->data;
  
@@ -695,7 +740,7 @@ index ade78b0..d6cecf6 100644
  
  		if (stream_is_ready(strm)) {
  
-@@ -1503,6 +1504,37 @@ int call_hold(struct call *call, bool hold)
+@@ -1503,6 +1530,154 @@ int call_hold(struct call *call, bool hold)
  }
  
  
@@ -718,6 +763,8 @@ index ade78b0..d6cecf6 100644
 +	int err;
 +	if (!call || !call->sess || !handler || call->on_hold == hold)
 +		return EINVAL;
++	if (call->recoveryh)
++		return EBUSY;
 +	err = sipsess_watch_modify(call->sess, handler, arg);
 +	if (err)
 +		return err;
@@ -730,10 +777,125 @@ index ade78b0..d6cecf6 100644
 +}
 +
 +
++static void recovery_response(int err, const struct sip_msg *msg, void *arg)
++{
++	struct call *call = arg;
++	sip_resp_h *handler = call->recoveryh;
++	void *data = call->recovery_arg;
++	call->recoveryh = NULL;
++	call->recovery_arg = NULL;
++	if (handler)
++		handler(err, msg, data);
++}
++
++
++/* Unlike call_modify(), do not apply the old remote SDP to newly gathered
++ * ICE/TURN state. The normal answer handler updates the stream on 2xx. */
++static int recovery_offer(struct call *call)
++{
++	struct mbuf *desc = NULL;
++	int err = sipsess_watch_modify(call->sess, recovery_response, call);
++	if (err)
++		return err;
++	if (call->resume_on_recovery) {
++		call->on_hold = false;
++		stream_hold(audio_strm(call->audio), false);
++	}
++	err = bevent_call_emit(BEVENT_CALL_LOCAL_SDP, call, "offer");
++	if (!err)
++		err = call_sdp_get(call, &desc, true);
++	if (!err)
++		err = sipsess_modify(call->sess, desc);
++	mem_deref(desc);
++	if (err)
++		(void)sipsess_watch_modify(call->sess, NULL, NULL);
++	return err;
++}
++
++
++void call_cancel_recovery(struct call *call)
++{
++	if (!call || !call->recoveryh)
++		return;
++	sipsess_abort_modify(call->sess, recovery_response, call);
++	call->recoveryh = NULL;
++	call->recovery_arg = NULL;
++	call->discard_gather = true;
++	if (call->gathering) {
++		call->gathering = false;
++		stream_cancel_gather(audio_strm(call->audio));
++		call->mnats = mem_deref(call->mnats);
++	}
++}
++
++
++int call_recover_audio(struct call *call, bool resume, sip_resp_h *handler,
++		       void *arg)
++{
++	const struct network *net = baresip_network();
++	const struct sa *local, *remote;
++	struct stream *s;
++	struct account *acc;
++	int err;
++
++	if (!call || !handler || !call->audio || call->video ||
++	    call->state != CALL_STATE_ESTABLISHED)
++		return EINVAL;
++	if (call->recoveryh || call->on_hold != resume ||
++	    !sipsess_can_watch_modify(call->sess))
++		return EBUSY;
++
++	s = audio_strm(call->audio);
++	remote = sdp_media_raddr(stream_sdpmedia(s));
++	local = net_laddr_for(net, remote);
++	if (!local)
++		local = net_laddr_af(net, sa_af(remote));
++	if (!local)
++		local = net_laddr_af(net, AF_INET);
++	if (!local)
++		local = net_laddr_af(net, AF_INET6);
++	if (!local)
++		return EADDRNOTAVAIL;
++
++	err = stream_rebind_audio(s, local);
++	if (err)
++		return err;
++
++	call->af = sa_af(local);
++	sdp_session_set_laddr(call->sdp, local);
++	call->mnats = mem_deref(call->mnats);
++	call->recoveryh = handler;
++	call->recovery_arg = arg;
++	call->resume_on_recovery = resume;
++	call->discard_gather = false;
++	acc = call->acc;
++	if (acc->mnat) {
++		/* A new ICE session supplies new ufrag/password values.
++		 * STUN and TURN similarly rediscover both mapped addresses. */
++		call->gathering = true;
++		err = acc->mnat->sessh(&call->mnats, acc->mnat,
++				net_dnsc(baresip_network()), call->af,
++				acc->stun_host, acc->stun_user, acc->stun_pass,
++				call->sdp, true, mnat_handler, call);
++		if (!err)
++			err = stream_regather(s, call->mnats);
++	}
++	else
++		err = recovery_offer(call);
++
++	if (err) {
++		call_cancel_recovery(call);
++		if (resume)
++			(void)call_restore_hold(call, true);
++	}
++	return err;
++}
++
++
  /**
   * Sets the audio local direction of the given call
   *
-@@ -1840,7 +1872,7 @@ int call_send_digit(struct call *call, char key)
+@@ -1840,7 +2015,7 @@ int call_send_digit(struct call *call, char key)
  
  	if (info) {
  		if (key != KEYCODE_REL) {
@@ -742,7 +904,7 @@ index ade78b0..d6cecf6 100644
  		}
  	}
  	else {
-@@ -2019,6 +2051,11 @@ static int sipsess_answer_handler(const struct sip_msg *msg, void *arg)
+@@ -2019,6 +2194,11 @@ static int sipsess_answer_handler(const struct sip_msg *msg, void *arg)
  		return err;
  	}
  
@@ -754,7 +916,7 @@ index ade78b0..d6cecf6 100644
  	if (detect_hold_resume(&hold_ev, call, old_rdir, false))
  		bevent_call_emit(hold_ev, call, "");
  
-@@ -2731,10 +2768,16 @@ static int call_print_replaces(struct re_printf *pf, const struct call *call) {
+@@ -2731,10 +2911,16 @@ static int call_print_replaces(struct re_printf *pf, const struct call *call) {
  
  static int send_invite(struct call *call)
  {
@@ -773,7 +935,7 @@ index ade78b0..d6cecf6 100644
  
  	if (!list_isempty(&call->streaml)) {
  		err = bevent_call_emit(BEVENT_CALL_LOCAL_SDP, call, "offer");
-@@ -2747,8 +2790,7 @@ static int send_invite(struct call *call)
+@@ -2747,8 +2933,7 @@ static int send_invite(struct call *call)
  			      call->local_name,
  			      call->local_uri,
  			      ua_cuser(call->ua),
@@ -783,7 +945,7 @@ index ade78b0..d6cecf6 100644
  			      "application/sdp",
  			      auth_handler, call->acc, true,
  			      call->id,
-@@ -2784,7 +2826,7 @@ static int send_invite(struct call *call)
+@@ -2784,7 +2969,7 @@ static int send_invite(struct call *call)
  }
  
  
@@ -792,7 +954,7 @@ index ade78b0..d6cecf6 100644
  {
  	struct mbuf *body;
  	int err;
-@@ -2796,8 +2838,15 @@ static int send_dtmf_info(struct call *call, char key)
+@@ -2796,8 +2981,15 @@ static int send_dtmf_info(struct call *call, char key)
  	    (key != '#'))
  		return EINVAL;
  
@@ -811,7 +973,7 @@ index ade78b0..d6cecf6 100644
  
  	err = sipsess_info(call->sess, "application/dtmf-relay", body,
 diff --git a/src/core.h b/src/core.h
-index a64d520..8545a14 100644
+index a64d520..163c74b 100644
 --- a/src/core.h
 +++ b/src/core.h
 @@ -232,6 +232,7 @@ int  reg_register(struct reg *reg, const char *reg_uri,
@@ -822,7 +984,17 @@ index a64d520..8545a14 100644
  bool reg_failed(const struct reg *reg);
  int  reg_debug(struct re_printf *pf, const struct reg *reg);
  int  reg_json_api(struct odict *od, const struct reg *reg);
-@@ -370,6 +371,7 @@ int ua_print_require(struct re_printf *pf, const struct ua *ua);
+@@ -344,6 +345,9 @@ int  stream_resend(struct stream *s, uint16_t seq, bool ext, bool marker,
+ 
+ /* Receive */
+ void stream_flush(struct stream *s);
++int stream_rebind_audio(struct stream *s, const struct sa *laddr);
++int stream_regather(struct stream *s, struct mnat_sess *sess);
++void stream_cancel_gather(struct stream *s);
+ int  stream_ssrc_rx(const struct stream *strm, uint32_t *ssrc);
+ 
+ 
+@@ -370,6 +374,7 @@ int ua_print_require(struct re_printf *pf, const struct ua *ua);
  struct call *ua_find_call_onhold(const struct ua *ua);
  struct call *ua_find_active_call(struct ua *ua);
  void ua_handle_options(struct ua *ua, const struct sip_msg *msg);
@@ -831,7 +1003,7 @@ index a64d520..8545a14 100644
  bool ua_handle_refer(struct ua *ua, const struct sip_msg *msg);
  void sipsess_conn_handler(const struct sip_msg *msg, void *arg);
 diff --git a/src/reg.c b/src/reg.c
-index 6179867..0a0da2b 100644
+index 6179867..9206de8 100644
 --- a/src/reg.c
 +++ b/src/reg.c
 @@ -16,6 +16,8 @@ struct reg {
@@ -865,7 +1037,7 @@ index 6179867..0a0da2b 100644
  
  		reg->paddr = msg->src;
 +		reg->verified_flow = mem_deref(reg->verified_flow);
-+		if (msg->tp == SIP_TRANSP_TLS && uag_cfg()->verify_server) {
++		if (uag_cfg()->verify_server && sip_tls_verified(msg)) {
 +			reg->verified_flow = mem_ref(msg->sock);
 +			reg->valid_until = tmr_jiffies() +
 +				1000ULL * sipreg_proxy_expires(reg->sipreg);
@@ -923,7 +1095,7 @@ index 6179867..0a0da2b 100644
 +
 +bool reg_verified_flow(const struct reg *reg, const struct sip_msg *msg)
 +{
-+	return reg_isok(reg) && msg && msg->tp == SIP_TRANSP_TLS &&
++	return reg_isok(reg) && sip_tls_verified(msg) &&
 +		msg->sock && msg->sock == reg->verified_flow &&
 +		sa_cmp(&reg->paddr, &msg->src, SA_ALL) &&
 +		tmr_jiffies() < reg->valid_until;
@@ -931,13 +1103,167 @@ index 6179867..0a0da2b 100644
  
  
 diff --git a/src/stream.c b/src/stream.c
-index f3d267a..06d5c6e 100644
+index f3d267a..082a833 100644
 --- a/src/stream.c
 +++ b/src/stream.c
-@@ -1145,6 +1145,16 @@ const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm)
+@@ -85,6 +85,8 @@ struct stream {
+ 	uint8_t extmap_counter;
+ 
+ 	struct sender tx;
++	uint32_t sent_packets;
++	uint32_t received_reports;
+ 
+ 	struct rtp_receiver *rx;
+ 	struct rxmain rxm;
+@@ -347,6 +349,17 @@ static void check_rtp_handler(void *arg)
+ 
+ void stream_process_rtcp(struct stream *strm, struct rtcp_msg *msg)
+ {
++	/* Only a report from the current remote RTP/SDP source can keep a
++	 * silent stream alive. Exclude reflected local and unrelated SR/RR. */
++	if (msg->hdr.pt == RTCP_SR || msg->hdr.pt == RTCP_RR) {
++		uint32_t peer;
++		uint32_t reporter = msg->hdr.pt == RTCP_SR ?
++			msg->r.sr.ssrc : msg->r.rr.ssrc;
++		if (reporter != rtp_sess_ssrc(strm->rtp) &&
++		    !stream_ssrc_rx(strm, &peer) && peer == reporter)
++			++strm->received_reports;
++	}
++
+ 	if (msg->hdr.pt == RTCP_SR && msg->hdr.count) {
+ 		(void)rtcp_stats(strm->rtp, msg->r.sr.ssrc, &strm->rtcp_stats);
+ 	}
+@@ -362,10 +375,20 @@ void stream_process_rtcp(struct stream *strm, struct rtcp_msg *msg)
  }
  
  
++static void configure_media_sockets(struct stream *s)
++{
++	uint8_t tos = s->type == MEDIA_AUDIO ? s->cfg.rtp_tos : s->cfg.rtpv_tos;
++	(void)udp_settos(rtp_sock(s->rtp), tos);
++	(void)udp_settos(rtcp_sock(s->rtp), tos);
++	udp_rxsz_set(rtp_sock(s->rtp), RTP_RECV_SIZE);
++	udp_sockbuf_set(rtp_sock(s->rtp),
++			s->type == MEDIA_VIDEO ? 65536 * 8 : 65536);
++}
++
++
+ static int stream_sock_alloc(struct stream *s, int af)
+ {
+ 	struct sa laddr;
+-	uint8_t tos;
+ 	int err;
+ 
+ 	if (!s)
+@@ -384,22 +407,67 @@ static int stream_sock_alloc(struct stream *s, int af)
+ 		return err;
+ 	}
+ 
+-	tos = s->type == MEDIA_AUDIO ? s->cfg.rtp_tos : s->cfg.rtpv_tos;
+-	(void)udp_settos(rtp_sock(s->rtp), tos);
+-	(void)udp_settos(rtcp_sock(s->rtp), tos);
++	configure_media_sockets(s);
++	rtprecv_set_socket(s->rx, s->rtp);
++	return 0;
++}
+ 
+-	udp_rxsz_set(rtp_sock(s->rtp), RTP_RECV_SIZE);
+ 
+-	if (s->type == MEDIA_VIDEO)
+-		udp_sockbuf_set(rtp_sock(s->rtp), 65536 * 8);
+-	else
+-		udp_sockbuf_set(rtp_sock(s->rtp), 65536);
++void stream_cancel_gather(struct stream *s)
++{
++	if (!s)
++		return;
++	s->mns = mem_deref(s->mns);
++	s->mnat_connected = false;
++}
+ 
+-	rtprecv_set_socket(s->rx, s->rtp);
++
++/* Audio-only, one receive loop. Swap the RTP and RTCP descriptors under
++ * the same lock as rtp_send, then rebuild only address-dependent state. */
++int stream_rebind_audio(struct stream *s, const struct sa *laddr)
++{
++	struct sa rtcp;
++	int err;
++	if (!s || !s->rtp || s->type != MEDIA_AUDIO || !laddr)
++		return EINVAL;
++	if (s->rxm.use_rxthread || s->bundle)
++		return ENOTSUP;
++
++	mtx_lock(s->tx.lock);
++	err = rtp_rebind(s->rtp, laddr, s->cfg.rtp_ports.min,
++			 s->cfg.rtp_ports.max);
++	if (!err)
++		re_atomic_rls_set(&s->tx.enabled, false);
++	mtx_unlock(s->tx.lock);
++	if (err)
++		return err;
++
++	tmr_cancel(&s->tmr_natph);
++	rtcp_start(s->rtp, s->cname, NULL);
++	stream_cancel_gather(s);
++	configure_media_sockets(s);
++	stream_flush(s);
++	sdp_media_set_laddr(s->sdp, rtp_local(s->rtp));
++	sa_init(&rtcp, sa_af(laddr));
++	/* No RTCP attribute means RTP + 1. NAT may replace this value. */
++	sdp_media_set_laddr_rtcp(s->sdp, &rtcp);
++	sdp_media_del_lattr(s->sdp, "candidate");
++	sdp_media_del_lattr(s->sdp, "remote-candidates");
++	sdp_media_del_lattr(s->sdp, "ice-mismatch");
+ 	return 0;
+ }
+ 
+ 
++int stream_regather(struct stream *s, struct mnat_sess *sess)
++{
++	if (!s || !sess || !s->mnat || !s->mnat->mediah)
++		return EINVAL;
++	return s->mnat->mediah(&s->mns, sess, rtp_sock(s->rtp),
++			      s->rtcp_mux ? NULL : rtcp_sock(s->rtp), s->sdp,
++			      rtprecv_mnat_connected_handler, s->rx);
++}
++
++
+ /**
+  * Start media encryption
+  *
+@@ -762,8 +830,14 @@ int stream_send(struct stream *s, bool ext, bool marker, int pt, uint32_t ts,
+ 
+ 	if (pt >= 0) {
+ 		mtx_lock(s->tx.lock);
++		if (!re_atomic_acq(&s->tx.enabled)) {
++			mtx_unlock(s->tx.lock);
++			return 0;
++		}
+ 		err = rtp_send(s->rtp, &s->tx.raddr_rtp, ext, marker, pt, ts,
+ 			       tmr_jiffies_rt_usec(), mb);
++		if (!err)
++			++s->sent_packets;
+ 		mtx_unlock(s->tx.lock);
+ 		if (err)
+ 			metric_inc_err(s->tx.metric);
+@@ -1145,6 +1219,29 @@ const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm)
+ }
+ 
+ 
++/* Count successfully submitted RTP separately from the attempted sends
++ * in the public metrics. The UA event loop owns received_reports. */
++void stream_flow(const struct stream *strm, uint32_t *tx, uint32_t *rx,
++		 uint32_t *reports)
++{
++	mtx_lock(strm->tx.lock);
++	*tx = strm->sent_packets;
++	mtx_unlock(strm->tx.lock);
++	*rx = stream_metric_get_rx_n_packets(strm);
++	*reports = strm->received_reports;
++}
++
++
 +/* The receiver releases its lock before libre takes the RTCP lock.
 + * Copy values synchronously while the UA thread owns the live stream. */
 +void stream_quality(const struct stream *strm, struct rtcp_quality *out)

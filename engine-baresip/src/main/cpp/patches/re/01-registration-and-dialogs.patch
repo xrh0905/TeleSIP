@@ -1,5 +1,5 @@
 diff --git a/include/re_rtp.h b/include/re_rtp.h
-index 066352c..0a4f09a 100644
+index 066352c..941ad5f 100644
 --- a/include/re_rtp.h
 +++ b/include/re_rtp.h
 @@ -219,6 +219,15 @@ struct rtcp_msg {
@@ -18,7 +18,16 @@ index 066352c..0a4f09a 100644
  /** RTCP Statistics */
  struct rtcp_stats {
  	struct {
-@@ -310,6 +319,8 @@ int   rtcp_send_fir_rfc5104(struct rtp_sock *rs, uint32_t ssrc,
+@@ -262,6 +271,8 @@ typedef void (rtcp_recv_h)(const struct sa *src, struct rtcp_msg *msg,
+ 
+ /* RTP api */
+ int   rtp_alloc(struct rtp_sock **rsp);
++int   rtp_rebind(struct rtp_sock *rs, const struct sa *ip,
++		 uint16_t min_port, uint16_t max_port);
+ int   rtp_listen(struct rtp_sock **rsp, int proto, const struct sa *ip,
+ 		 uint16_t min_port, uint16_t max_port, bool enable_rtcp,
+ 		 rtp_recv_h *recvh, rtcp_recv_h *rtcph, void *arg);
+@@ -310,6 +321,8 @@ int   rtcp_send_fir_rfc5104(struct rtp_sock *rs, uint32_t ssrc,
  int   rtcp_debug(struct re_printf *pf, const struct rtp_sock *rs);
  void *rtcp_sock(const struct rtp_sock *rs);
  int   rtcp_stats(struct rtp_sock *rs, uint32_t ssrc, struct rtcp_stats *stats);
@@ -28,29 +37,44 @@ index 066352c..0a4f09a 100644
  
  /* RTCP utils */
 diff --git a/include/re_sip.h b/include/re_sip.h
-index b0aaac8..39fbd8d 100644
+index b0aaac8..63f1bdd 100644
 --- a/include/re_sip.h
 +++ b/include/re_sip.h
-@@ -272,6 +272,8 @@ typedef bool(sip_msg_h)(const struct sip_msg *msg, void *arg);
+@@ -268,10 +268,20 @@ struct sip_keepalive;
+ struct sip_uas_auth;
+ struct dnsc;
+ 
++/* Keep the TLS policy attached to the target across transaction retries,
++ * CANCEL, and cached ACK retransmissions. The host is reference counted. */
++struct sip_target {
++	char *host;
++	bool allow_tls_errors;
++};
++
+ typedef bool(sip_msg_h)(const struct sip_msg *msg, void *arg);
  typedef int(sip_send_h)(enum sip_transp tp, struct sa *src,
  			const struct sa *dst, struct mbuf *mb,
  			struct mbuf **contp, void *arg);
 +typedef void(sip_packet_h)(enum sip_transp tp, const struct sa *dst,
-+			   char *identity, struct mbuf *packet, void *arg);
++			   struct sip_target target, struct mbuf *packet,
++			   void *arg);
  typedef int(sip_conn_h)(struct sa *src, const struct sa *dst, struct mbuf *mb,
  			void *arg);
  typedef void(sip_resp_h)(int err, const struct sip_msg *msg, void *arg);
-@@ -297,6 +299,9 @@ int  sip_alloc(struct sip **sipp, struct dnsc *dnsc, uint32_t ctsz,
+@@ -297,6 +307,12 @@ int  sip_alloc(struct sip **sipp, struct dnsc *dnsc, uint32_t ctsz,
  	       uint32_t stsz, uint32_t tcsz, const char *software,
  	       sip_exit_h *exith, void *arg);
  void sip_close(struct sip *sip, bool force);
 +typedef void (sip_route_h)(bool ack, unsigned flags, void *arg);
 +int sip_set_outbound_hop(struct sip *sip, const char *hop, bool proxy,
-+			 sip_route_h *routeh, void *arg);
++			 bool allow_tls_errors, sip_route_h *routeh, void *arg);
++bool sip_tls_verified(const struct sip_msg *msg);
++int sip_send_target(struct sip *sip, enum sip_transp tp, const struct sa *dst,
++		    struct sip_target target, struct mbuf *mb);
  int  sip_listen(struct sip_lsnr **lsnrp, struct sip *sip, bool req,
  		sip_msg_h *msgh, void *arg);
  int  sip_debug(struct re_printf *pf, const struct sip *sip);
-@@ -346,6 +351,10 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
+@@ -346,7 +362,14 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
  		  const char *met, struct sip_dialog *dlg, uint32_t cseq,
  		  struct sip_auth *auth, sip_send_h *sendh, sip_resp_h *resph,
  		  void *arg, const char *fmt, ...);
@@ -59,10 +83,14 @@ index b0aaac8..39fbd8d 100644
 +	      sip_packet_h *packeth, sip_resp_h *resph, void *arg,
 +	      const char *fmt, ...);
  void sip_request_cancel(struct sip_request *req);
++int  sip_request_retire_invite(struct sip_request **owner,
++			       struct sip_request *req, sip_resp_h *resph,
++			       void *arg);
  bool sip_request_loops(struct sip_loopstate *ls, uint16_t scode);
  void sip_loopstate_reset(struct sip_loopstate *ls);
+ bool sip_request_provrecv(const struct sip_request *req);
 diff --git a/include/re_sipsess.h b/include/re_sipsess.h
-index b228be5..363efd7 100644
+index b228be5..c93da98 100644
 --- a/include/re_sipsess.h
 +++ b/include/re_sipsess.h
 @@ -18,6 +18,9 @@ enum sdp_neg_state {
@@ -75,11 +103,13 @@ index b228be5..363efd7 100644
  typedef int  (sipsess_desc_h)(struct mbuf **descp, const struct sa *src,
  			      const struct sa *dst, void *arg);
  typedef int  (sipsess_offer_h)(struct mbuf **descp, const struct sip_msg *msg,
-@@ -74,6 +77,7 @@ int  sipsess_answer(struct sipsess *sess, uint16_t scode, const char *reason,
+@@ -74,6 +77,9 @@ int  sipsess_answer(struct sipsess *sess, uint16_t scode, const char *reason,
  int  sipsess_reject(struct sipsess *sess, uint16_t scode, const char *reason,
  		    const char *fmt, ...);
  int  sipsess_modify(struct sipsess *sess, struct mbuf *desc);
 +int  sipsess_watch_modify(struct sipsess *sess, sip_resp_h *handler, void *arg);
++bool sipsess_can_watch_modify(const struct sipsess *sess);
++void sipsess_abort_modify(struct sipsess *sess, sip_resp_h *handler, void *arg);
  int  sipsess_info(struct sipsess *sess, const char *ctype, struct mbuf *body,
  		  sip_resp_h *resph, void *arg);
  int  sipsess_set_close_headers(struct sipsess *sess, const char *hdrs, ...);
@@ -101,6 +131,32 @@ index f9b9700..1e57b22 100644
  
  int telev_digit2code(int digit);
  int telev_code2digit(int code);
+diff --git a/include/re_tls.h b/include/re_tls.h
+index 61b05a4..0815642 100644
+--- a/include/re_tls.h
++++ b/include/re_tls.h
+@@ -71,6 +71,8 @@ int tls_srtp_keyinfo(const struct tls_conn *tc, enum srtp_suite *suite,
+ const char *tls_cipher_name(const struct tls_conn *tc);
+ int tls_set_ciphers(struct tls *tls, const char *cipherv[], size_t count);
+ int tls_set_verify_server(struct tls_conn *tc, const char *host);
++int tls_set_verify_server_handler(struct tls_conn *tc, const char *host,
++				 int (*verifyh)(int ok, void *arg), void *arg);
+ int tls_verify_client(struct tls_conn *tc);
+ 
+ int tls_get_issuer(struct tls *tls, struct mbuf *mb);
+diff --git a/include/re_udp.h b/include/re_udp.h
+index 28636c1..97df3b6 100644
+--- a/include/re_udp.h
++++ b/include/re_udp.h
+@@ -24,6 +24,8 @@ typedef void (udp_error_h)(int err, void *arg);
+ 
+ int  udp_listen(struct udp_sock **usp, const struct sa *local,
+ 		udp_recv_h *rh, void *arg);
++int  udp_replace_pair(struct udp_sock *a, struct udp_sock *b,
++		      struct udp_sock *new_a, struct udp_sock *new_b);
+ int  udp_alloc_sockless(struct udp_sock **usp,
+ 			udp_send_h *sendh, udp_recv_h *recvh, void *arg);
+ int  udp_alloc_fd(struct udp_sock **usp, re_sock_t fd,
 diff --git a/src/main/main.c b/src/main/main.c
 index b2a72a9..b85c2c8 100644
 --- a/src/main/main.c
@@ -151,8 +207,92 @@ index c59cd28..fc080a7 100644
  };
  
  
+diff --git a/src/rtp/rtp.c b/src/rtp/rtp.c
+index 5267fdc..e18352e 100644
+--- a/src/rtp/rtp.c
++++ b/src/rtp/rtp.c
+@@ -163,6 +163,16 @@ static void rtcp_recv_handler(const struct sa *src, struct mbuf *mb, void *arg)
+ 
+ 	while (0 == rtcp_decode(&msg, mb)) {
+ 
++		/* A reflected local SR/RR is not peer feedback. Reject it
++		 * before either the quality estimator or the media receiver
++		 * sees it. Compare the reporter, not a report block (which
++		 * is supposed to describe our own transmitted SSRC). */
++		if ((msg->hdr.pt == RTCP_SR && msg->r.sr.ssrc == rs->enc.ssrc) ||
++		    (msg->hdr.pt == RTCP_RR && msg->r.rr.ssrc == rs->enc.ssrc)) {
++			mem_deref(msg);
++			continue;
++		}
++
+ 		/* handle internally first */
+ 		rtcp_handler(rs->rtcp, msg);
+ 
+@@ -216,11 +226,11 @@ static void udp_recv_handler(const struct sa *src, struct mbuf *mb, void *arg)
+ static int udp_range_listen(struct rtp_sock *rs, const struct sa *ip,
+ 			    uint16_t min_port, uint16_t max_port)
+ {
+-	struct sa rtcp;
++	struct sa rtp, rtcp;
+ 	int tries = 64;
+ 	int err = 0;
+ 
+-	rs->local = rtcp = *ip;
++	rtp = rtcp = *ip;
+ 
+ 	/* try hard */
+ 	while (tries--) {
+@@ -230,8 +240,8 @@ static int udp_range_listen(struct rtp_sock *rs, const struct sa *ip,
+ 		port = (min_port + (rand_u16() % (max_port - min_port)));
+ 		port &= 0xfffe;
+ 
+-		sa_set_port(&rs->local, port);
+-		err = udp_listen(&us_rtp, &rs->local, udp_recv_handler, rs);
++		sa_set_port(&rtp, port);
++		err = udp_listen(&us_rtp, &rtp, udp_recv_handler, rs);
+ 		if (err)
+ 			continue;
+ 
+@@ -242,7 +252,17 @@ static int udp_range_listen(struct rtp_sock *rs, const struct sa *ip,
+ 			continue;
+ 		}
+ 
+-		/* OK */
++		if (rs->sock_rtp) {
++			err = udp_replace_pair(rs->sock_rtp, rs->sock_rtcp,
++					       us_rtp, us_rtcp);
++			mem_deref(us_rtp);
++			mem_deref(us_rtcp);
++			if (!err)
++				rs->local = rtp;
++			break;
++		}
++
++		rs->local = rtp;
+ 		rs->sock_rtp = us_rtp;
+ 		rs->sock_rtcp = us_rtcp;
+ 		break;
+@@ -252,6 +272,18 @@ static int udp_range_listen(struct rtp_sock *rs, const struct sa *ip,
+ }
+ 
+ 
++/* A fresh source port also creates a new NAT binding on same-IP handoffs.
++ * Preserve SSRC, sequence, RTCP session and the encryption helper objects. */
++int rtp_rebind(struct rtp_sock *rs, const struct sa *ip,
++	       uint16_t min_port, uint16_t max_port)
++{
++	if (!rs || !rs->sock_rtp || !rs->sock_rtcp || !ip ||
++	    min_port >= max_port)
++		return EINVAL;
++	return udp_range_listen(rs, ip, min_port, max_port);
++}
++
++
+ /**
+  * Allocate a new RTP socket
+  *
 diff --git a/src/rtp/sess.c b/src/rtp/sess.c
-index 0922380..a07b5ee 100644
+index 0922380..8d05a90 100644
 --- a/src/rtp/sess.c
 +++ b/src/rtp/sess.c
 @@ -32,6 +32,8 @@
@@ -312,7 +452,7 @@ index 0922380..a07b5ee 100644
  	}
  
  	mbr->s->last_rtp_ts = hdr->ts;
-@@ -666,6 +758,48 @@ out:
+@@ -666,6 +758,51 @@ out:
  }
  
  
@@ -347,7 +487,10 @@ index 0922380..a07b5ee 100644
 +			out->rx_jitter_ms = jitter_ms(s->jitter >> 4,
 +						      sess->srate_rx);
 +	}
-+	if (sess->feedback.valid &&
++	/* Ignore reports from an unrelated or superseded media source. */
++	if (sess->feedback.valid && rx_ssrc &&
++	    sess->feedback.reporter == *rx_ssrc &&
++	    sess->feedback.reporter != rtp_sess_ssrc(rs) &&
 +	    now - sess->feedback.received_ms <= QUALITY_MAX_AGE) {
 +		out->tx_loss_bp = sess->feedback.loss_bp;
 +		out->rtt_ms = sess->feedback.rtt_ms;
@@ -362,10 +505,37 @@ index 0922380..a07b5ee 100644
   * Get the RTCP Statistics for a source
   *
 diff --git a/src/sip/ctrans.c b/src/sip/ctrans.c
-index f1abbf0..2783c70 100644
+index f1abbf0..df4ca64 100644
 --- a/src/sip/ctrans.c
 +++ b/src/sip/ctrans.c
-@@ -249,9 +249,10 @@ static void invite_response(struct sip_ctrans *ct, const struct sip_msg *msg)
+@@ -45,7 +45,7 @@ struct sip_ctrans {
+ 	struct sip_connqent *qent;
+ 	char *met;
+ 	char *branch;
+-	char *host;
++	struct sip_target target;
+ 	sip_conn_h *connh;
+ 	sip_resp_h *resph;
+ 	void *arg;
+@@ -114,7 +114,7 @@ static void destructor(void *arg)
+ 	tmr_cancel(&ct->tmre);
+ 	mem_deref(ct->met);
+ 	mem_deref(ct->branch);
+-	mem_deref(ct->host);
++	mem_deref(ct->target.host);
+ 	mem_deref(ct->qent);
+ 	mem_deref(ct->req);
+ 	mem_deref(ct->mb);
+@@ -220,7 +220,7 @@ static void retransmit_handler(void *arg)
+ 	tmr_start(&ct->tmre, timeout, retransmit_handler, ct);
+ 
+ 	err = sip_transp_send(&ct->qent, ct->sip, NULL, ct->tp, &ct->dst,
+-			      ct->host, ct->mb, connect_handler,
++			      ct->target, ct->mb, connect_handler,
+ 			      transport_handler, ct);
+ 	if (err) {
+ 		terminate(ct, err);
+@@ -249,9 +249,9 @@ static void invite_response(struct sip_ctrans *ct, const struct sip_msg *msg)
  		else {
  			ct->state = COMPLETED;
  
@@ -373,45 +543,93 @@ index f1abbf0..2783c70 100644
 -			(void)sip_send(ct->sip, NULL, ct->tp, &ct->dst,
 -				       ct->mb_ack);
 +			if (!request_copy(&ct->mb_ack, ct, "ACK", msg))
-+				(void)sip_send_conn(ct->sip, NULL, ct->tp,
-+					&ct->dst, ct->host, ct->mb_ack,
-+					NULL, NULL);
++				(void)sip_send_target(ct->sip, ct->tp,
++					&ct->dst, ct->target, ct->mb_ack);
  
  			ct->resph(0, msg, ct->arg);
  
-@@ -268,7 +269,8 @@ static void invite_response(struct sip_ctrans *ct, const struct sip_msg *msg)
+@@ -268,7 +268,8 @@ static void invite_response(struct sip_ctrans *ct, const struct sip_msg *msg)
  		if (msg->scode < 300)
  			break;
  
 -		(void)sip_send(ct->sip, NULL, ct->tp, &ct->dst, ct->mb_ack);
-+		(void)sip_send_conn(ct->sip, NULL, ct->tp, &ct->dst,
-+				    ct->host, ct->mb_ack, NULL, NULL);
++		(void)sip_send_target(ct->sip, ct->tp, &ct->dst, ct->target,
++				      ct->mb_ack);
  		break;
  
  	default:
+@@ -325,7 +326,7 @@ static bool response_handler(const struct sip_msg *msg, void *arg)
+ 
+ int sip_ctrans_request(struct sip_ctrans **ctp, struct sip *sip,
+ 		       enum sip_transp tp, const struct sa *dst, char *met,
+-		       char *branch, char *host, struct mbuf *mb,
++		       char *branch, struct sip_target target, struct mbuf *mb,
+ 		       sip_conn_h *connh,
+ 		       sip_resp_h *resph, void *arg)
+ {
+@@ -343,7 +344,8 @@ int sip_ctrans_request(struct sip_ctrans **ctp, struct sip *sip,
+ 
+ 	ct->invite = !strcmp(met, "INVITE");
+ 	ct->branch = mem_ref(branch);
+-	ct->host   = mem_ref(host);
++	ct->target = target;
++	ct->target.host = mem_ref(target.host);
+ 	ct->met    = mem_ref(met);
+ 	ct->mb     = mem_ref(mb);
+ 	ct->dst    = *dst;
+@@ -354,7 +356,7 @@ int sip_ctrans_request(struct sip_ctrans **ctp, struct sip *sip,
+ 	ct->resph  = resph ? resph : dummy_handler;
+ 	ct->arg    = arg;
+ 
+-	err = sip_transp_send(&ct->qent, sip, NULL, tp, dst, host, mb,
++	err = sip_transp_send(&ct->qent, sip, NULL, tp, dst, target, mb,
+ 			      connect_handler, transport_handler, ct);
+ 	if (err)
+ 		goto out;
 @@ -405,7 +407,7 @@ int sip_ctrans_cancel(struct sip_ctrans *ct)
  		goto out;
  
  	err = sip_ctrans_request(NULL, ct->sip, ct->tp, &ct->dst, cancel,
 -				 ct->branch, NULL, mb, NULL, NULL, NULL);
-+				 ct->branch, ct->host, mb, NULL, NULL, NULL);
++				 ct->branch, ct->target, mb, NULL, NULL, NULL);
  	if (err)
  		goto out;
  
+@@ -417,6 +419,19 @@ int sip_ctrans_cancel(struct sip_ctrans *ct)
+ }
+ 
+ 
++/* Keep the branch registered for a racing final response. No more
++ * INVITEs should be emitted, even if the TLS handshake finishes later. */
++void sip_ctrans_retire_invite(struct sip_ctrans *ct)
++{
++	tmr_cancel(&ct->tmre);
++	ct->qent = mem_deref(ct->qent);
++	if (ct->state == PROCEEDING)
++		(void)sip_ctrans_cancel(ct);
++	else
++		tmr_start(&ct->tmr, 64 * SIP_T1, tmr_handler, ct);
++}
++
++
+ int sip_ctrans_init(struct sip *sip, uint32_t sz)
+ {
+ 	int err;
 diff --git a/src/sip/dialog.c b/src/sip/dialog.c
-index cc672fe..d56cfb4 100644
+index cc672fe..4cef813 100644
 --- a/src/sip/dialog.c
 +++ b/src/sip/dialog.c
-@@ -22,6 +22,8 @@
+@@ -22,6 +22,9 @@
  
  struct sip_dialog {
  	struct uri route;
 +	struct sa peer;
 +	char *tls_identity;
++	bool redirected;
  	struct mbuf *mb;
  	char *callid;
  	char *ltag;
-@@ -50,6 +52,7 @@ static void destructor(void *arg)
+@@ -50,6 +53,7 @@ static void destructor(void *arg)
  	struct sip_dialog *dlg = arg;
  
  	mem_deref(dlg->callid);
@@ -419,46 +637,79 @@ index cc672fe..d56cfb4 100644
  	mem_deref(dlg->ltag);
  	mem_deref(dlg->rtag);
  	mem_deref(dlg->uri);
-@@ -220,6 +223,8 @@ int sip_dialog_accept(struct sip_dialog **dlgp, const struct sip_msg *msg)
+@@ -220,6 +224,8 @@ int sip_dialog_accept(struct sip_dialog **dlgp, const struct sip_msg *msg)
  	dlg->lseq = rand_u16();
  	dlg->rseq = msg->cseq.num;
  	dlg->tp   = msg->tp;
 +	dlg->peer = msg->src;
-+	dlg->tls_identity = sip_verified_identity(msg);
++	dlg->tls_identity = sip_tls_identity(msg);
  
  	err = pl_strdup(&dlg->uri, &addr.auri);
  	if (err)
-@@ -344,6 +349,8 @@ int sip_dialog_create(struct sip_dialog *dlg, const struct sip_msg *msg)
+@@ -344,6 +350,8 @@ int sip_dialog_create(struct sip_dialog *dlg, const struct sip_msg *msg)
  	dlg->uri  = mem_ref(uri);
  	dlg->rseq = msg->req ? msg->cseq.num : 0;
  	dlg->tp   = msg->tp;
 +	dlg->peer = msg->src;
-+	dlg->tls_identity = sip_verified_identity(msg);
++	dlg->tls_identity = sip_tls_identity(msg);
  
   out:
  	mem_deref(renc.mb);
-@@ -394,6 +401,8 @@ int sip_dialog_fork(struct sip_dialog **dlgp, struct sip_dialog *odlg,
+@@ -394,6 +402,9 @@ int sip_dialog_fork(struct sip_dialog **dlgp, struct sip_dialog *odlg,
  	dlg->lseqinv = odlg->lseqinv;
  	dlg->rseq    = msg->req ? msg->cseq.num : 0;
  	dlg->tp      = msg->tp;
 +	dlg->peer = msg->src;
-+	dlg->tls_identity = sip_verified_identity(msg);
++	dlg->tls_identity = sip_tls_identity(msg);
++	dlg->redirected = odlg->redirected;
  
  	err = pl_strdup(&dlg->uri, &addr.auri);
  	if (err)
-@@ -598,6 +607,60 @@ const struct uri *sip_dialog_route(const struct sip_dialog *dlg)
+@@ -523,6 +534,21 @@ int sip_dialog_update(struct sip_dialog *dlg, const struct sip_msg *msg)
+ 	dlg->uri   = mem_ref(uri);
+ 	dlg->route = route;
+ 	dlg->cpos  = cpos;
++	if (!msg->req && msg->scode / 100 == 3)
++		dlg->redirected = true;
++	/* A successful target refresh can arrive on a new network. Retain
++	 * only a connection with the same original TLS name, never an
++	 * identity taken from the peer's Contact or DNS address. */
++	if (!msg->req && msg->scode / 100 == 2 && dlg->tls_identity) {
++		char *identity = sip_tls_identity(msg);
++		if (identity && !str_casecmp(identity, dlg->tls_identity)) {
++			mem_deref(dlg->tls_identity);
++			dlg->tls_identity = identity;
++			dlg->peer = msg->src;
++		}
++		else
++			mem_deref(identity);
++	}
+  out:
+ 	mem_deref(mb);
+ 	mem_deref(rtag);
+@@ -598,6 +624,79 @@ const struct uri *sip_dialog_route(const struct sip_dialog *dlg)
  }
  
  
-+/* An explicit outbound proxy remains the transport hop. Without one, an
-+ * IP-literal Contact returned by the authenticated service may describe its
-+ * public endpoint, while Android's DNS/VPN presents a different address.
-+ * With no Record-Route, use that service's existing verified flow. Never
-+ * copy trust to the address advertised in Contact or a different flow. */
++/* A Route or Record-Route supplied by another party does not inherit
++ * permission to ignore errors. An explicit proxy is a local transport
++ * override and remains the only TLS peer even with a route set. */
++bool sip_dialog_allows_exception(const struct sip *sip,
++				 const struct sip_dialog *dlg)
++{
++	return !dlg->redirected && (sip->explicit_proxy || !dlg->rend);
++}
++
++
++/* An IP-literal Contact may describe the service's public endpoint while
++ * Android's DNS/VPN presents a different address. Prefer the exact live
++ * flow. After network loss, resolve the same locally configured SIP hop
++ * again, with the same TLS rules. Do not copy policy to the Contact. */
 +unsigned sip_dialog_path(struct sip *sip, const struct sip_dialog *dlg,
 +			 struct sa *peer)
 +{
 +	struct sa advertised;
++	struct pl maddr;
 +	const struct uri *uri = &dlg->route;
 +	unsigned flags = dlg->tp == SIP_TRANSP_TLS ? 1u : 0;
 +	if (dlg->tls_identity)
@@ -478,10 +729,19 @@ index cc672fe..d56cfb4 100644
 +	    !pl_strcasecmp(&sip->hop_uri.host, dlg->tls_identity) &&
 +	    (!sip->hop_uri.port || sip->hop_uri.port == sa_port(&dlg->peer))) {
 +		flags |= 128;
-+		if ((sip->explicit_proxy || (!dlg->rend && (flags & 4))) &&
-+		    sip_same_tls_flow(sip, &dlg->peer, dlg->tls_identity)) {
-+			*peer = dlg->peer;
-+			flags |= 256 | 512;
++		bool same_name = !pl_strcasecmp(&uri->host,
++						dlg->tls_identity) &&
++			(!uri->port || uri->port == sa_port(&dlg->peer));
++		if (!dlg->redirected &&
++		    (sip->explicit_proxy || (!dlg->rend &&
++		     ((flags & 4) || same_name) &&
++		     msg_param_decode(&uri->params, "maddr", &maddr)))) {
++			flags |= 256;
++			if (sip_same_tls_flow(sip, &dlg->peer,
++					      dlg->tls_identity)) {
++				*peer = dlg->peer;
++				flags |= 512;
++			}
 +		}
 +	}
 +	return flags;
@@ -489,7 +749,7 @@ index cc672fe..d56cfb4 100644
 +
 +
 +/* Contact/Record-Route can use an IP literal for the TLS peer that just
-+ * established this dialog. Retain its authenticated DNS identity solely
++ * established this dialog. Retain its original DNS identity solely
 + * for in-dialog requests to that exact IP and port. Distinct hostnames,
 + * ports, peers and fresh dialogs keep their own normal verification. */
 +char *sip_dialog_identity(const struct sip_dialog *dlg, const char *host,
@@ -508,14 +768,15 @@ index cc672fe..d56cfb4 100644
  {
  	return dlg ? dlg->hash : 0;
 diff --git a/src/sip/request.c b/src/sip/request.c
-index 2066f00..ba1e374 100644
+index 2066f00..f15f414 100644
 --- a/src/sip/request.c
 +++ b/src/sip/request.c
-@@ -31,9 +31,12 @@ struct sip_request {
+@@ -31,9 +31,13 @@ struct sip_request {
  	char *met;
  	char *uri;
  	char *host;
 +	char *tls_identity;
++	bool allow_tls_errors;
 +	struct sa flow_peer;
  	char *branch;
  	struct mbuf *mb;
@@ -524,7 +785,25 @@ index 2066f00..ba1e374 100644
  	sip_resp_h *resph;
  	void *arg;
  	size_t sortkey;
-@@ -93,6 +96,7 @@ static void destructor(void *arg)
+@@ -41,6 +45,8 @@ struct sip_request {
+ 	bool tp_selected;
+ 	bool stateful;
+ 	bool canceled;
++	bool retired_register;
++	bool retired_invite;
+ 	bool provrecv;
+ 	uint16_t port;
+ 	uint16_t srcport;
+@@ -75,7 +81,7 @@ static void destructor(void *arg)
+ 		*req->reqp = NULL;
+ 		req->reqp  = NULL;
+ 
+-		if (req->provrecv) {
++		if (req->provrecv && !req->retired_invite) {
+ 			req->sendh = NULL;
+ 			req->resph = NULL;
+ 			sip_request_cancel(mem_ref(req));
+@@ -93,6 +99,7 @@ static void destructor(void *arg)
  	mem_deref(req->met);
  	mem_deref(req->uri);
  	mem_deref(req->host);
@@ -532,29 +811,79 @@ index 2066f00..ba1e374 100644
  	mem_deref(req->branch);
  	mem_deref(req->mb);
  }
-@@ -235,13 +239,19 @@ static int request(struct sip_request *req, enum sip_transp tp,
+@@ -110,7 +117,10 @@ static void terminate(struct sip_request *req, int err,
+ 	req->sendh = NULL;
+ 
+ 	if (req->resph) {
+-		req->resph(err, msg, req->arg);
++		if (req->retired_register)
++			req->resph(ENETRESET, NULL, req->arg);
++		else
++			req->resph(err, msg, req->arg);
+ 		req->resph = NULL;
+ 	}
+ }
+@@ -151,7 +161,10 @@ static void response_handler(int err, const struct sip_msg *msg, void *arg)
+ 
+ 	req->ct = NULL;
+ 
+-	if (!req->canceled && (err || (msg && msg->scode == 503)) &&
++	/* Do not resubmit an old transaction to addresses from a retired
++	 * network. Its owner can now retry with fresh local/DNS state. */
++	if (!req->canceled && !req->retired_register && err != ENETRESET &&
++	    (err || (msg && msg->scode == 503)) &&
+ 	    (req->addrl.head || req->srvl.head)) {
+ 
+ 		err = request_next(req);
+@@ -172,6 +185,10 @@ static int connect_handler(struct sa *src, const struct sa *dst,
+ 	struct mbuf *cont = NULL;
+ 	int err;
+ 
++	/* UDP retransmits bypass request() and rebuild the Contact here. */
++	if (req->retired_register || req->retired_invite)
++		return ENETRESET;
++
+ 	if (!sa_isset(src, SA_ALL))
+ 		return EINVAL;
+ 
+@@ -216,6 +233,9 @@ static int request(struct sip_request *req, enum sip_transp tp,
+ 	struct mbuf *mb   = NULL;
+ 	int err = ENOMEM;
+ 
++	if (req->retired_register)
++		return ENETRESET;
++
+ 	req->provrecv = false;
+ 
+ 	mem_deref(req->branch);
+@@ -235,13 +255,23 @@ static int request(struct sip_request *req, enum sip_transp tp,
  			goto out;
  	}
  
-+	char *identity = req->tls_identity ? req->tls_identity : req->host;
++	struct sip_target target = {
++		.host = req->tls_identity ? req->tls_identity : req->host,
++		.allow_tls_errors = tp == SIP_TRANSP_TLS &&
++				    req->allow_tls_errors
++	};
  	if (!req->stateful) {
 -		err = sip_send_conn(req->sip, NULL, tp, dst, req->host, mb,
-+		err = sip_send_conn(req->sip, NULL, tp, dst, identity, mb,
- 				    connect_handler, req);
+-				    connect_handler, req);
++		err = sip_transp_send(NULL, req->sip, NULL, tp, dst, target,
++				      mb, connect_handler, NULL, req);
 +		/* The send hook builds only optional headers. Cache the whole
 +		 * wire ACK after encoding, including its Via and SDP, along
 +		 * with the exact peer and TLS identity used on this attempt. */
 +		if (!err && req->packeth)
-+			req->packeth(tp, dst, identity, mb, req->arg);
++			req->packeth(tp, dst, target, mb, req->arg);
  	}
  	else {
  		err = sip_ctrans_request(&req->ct, req->sip, tp, dst, req->met,
 -					 req->branch, req->host, mb,
-+					 req->branch, identity, mb,
++					 req->branch, target, mb,
  					 connect_handler, response_handler,
  					 req);
  	}
-@@ -657,7 +667,8 @@ static int sip_request_alloc(struct sip_request **reqp,
+@@ -657,7 +687,8 @@ static int sip_request_alloc(struct sip_request **reqp,
  	if (!sip || !met || !uri || !route || !mb)
  		return EINVAL;
  
@@ -564,7 +893,23 @@ index 2066f00..ba1e374 100644
  		return ENOSYS;
  
  	req = mem_zalloc(sizeof(*req), destructor);
-@@ -689,8 +700,19 @@ static int sip_request_alloc(struct sip_request **reqp,
+@@ -674,8 +705,14 @@ static int sip_request_alloc(struct sip_request **reqp,
+ 	if (err)
+ 		goto out;
+ 
+-	if (msg_param_decode(&route->params, "maddr", &pl))
++	if (msg_param_decode(&route->params, "maddr", &pl)) {
+ 		pl = route->host;
++		/* Match the original URI before DNS. Two omitted ports allow
++		 * SRV to choose one. A supplied port must match exactly. */
++		req->allow_tls_errors = sip->allow_tls_errors &&
++			route->port == sip->hop_uri.port &&
++			!pl_casecmp(&route->host, &sip->hop_uri.host);
++	}
+ 
+ 	err = pl_strdup(&req->host, &pl);
+ 	if (err)
+@@ -689,8 +726,19 @@ static int sip_request_alloc(struct sip_request **reqp,
  	req->resph = resph;
  	req->arg   = arg;
  
@@ -585,7 +930,7 @@ index 2066f00..ba1e374 100644
  	}
  	else if (!msg_param_decode(&route->params, "transport", &pl)) {
  
-@@ -731,13 +753,16 @@ static int sip_request_send(struct sip_request *req, struct sip *sip,
+@@ -731,13 +779,16 @@ static int sip_request_send(struct sip_request *req, struct sip *sip,
  {
  	struct sa dst;
  	int err;
@@ -606,7 +951,7 @@ index 2066f00..ba1e374 100644
  		if (!req->stateful) {
  			mem_deref(req);
  			return err;
-@@ -797,6 +822,8 @@ int sip_request(struct sip_request **reqp, struct sip *sip, bool stateful,
+@@ -797,6 +848,8 @@ int sip_request(struct sip_request **reqp, struct sip *sip, bool stateful,
  	if (!sip || !met || !uri || !route || !mb)
  		return EINVAL;
  
@@ -615,7 +960,17 @@ index 2066f00..ba1e374 100644
  	err = sip_request_alloc(&req, sip, stateful, met, metl, uri, uril,
  				route, SIP_TRANSP_NONE, mb, sortkey, sendh,
  				resph, arg);
-@@ -886,6 +913,13 @@ int sip_requestf(struct sip_request **reqp, struct sip *sip, bool stateful,
+@@ -804,6 +857,9 @@ int sip_request(struct sip_request **reqp, struct sip *sip, bool stateful,
+ 		goto out;
+ 
+ 	req->reqp = reqp;
++	/* Without dialog context the route is caller-supplied. Only our
++	 * own explicit proxy override can carry the exception here. */
++	req->allow_tls_errors &= sip->explicit_proxy;
+ 	err = sip_request_send(req, sip, route);
+  out:
+ 
+@@ -886,6 +942,13 @@ int sip_requestf(struct sip_request **reqp, struct sip *sip, bool stateful,
  }
  
  
@@ -629,7 +984,7 @@ index 2066f00..ba1e374 100644
  /**
   * Send a SIP dialog request with formatted arguments
   *
-@@ -907,10 +941,43 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
+@@ -907,10 +970,43 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
  		  const char *met, struct sip_dialog *dlg, uint32_t cseq,
  		  struct sip_auth *auth, sip_send_h *sendh, sip_resp_h *resph,
  		  void *arg, const char *fmt, ...)
@@ -674,7 +1029,7 @@ index 2066f00..ba1e374 100644
  	int err;
  
  	if (!sip || !met || !dlg || !fmt)
-@@ -933,25 +1000,36 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
+@@ -933,25 +1029,39 @@ int sip_drequestf(struct sip_request **reqp, struct sip *sip, bool stateful,
  	if (err)
  		goto out;
  
@@ -708,15 +1063,70 @@ index 2066f00..ba1e374 100644
  	req->srcport = sip_dialog_srcport(dlg);
 -	err = sip_request_send(req, sip, sip_dialog_route(dlg));
 +	req->flow_peer = peer;
++	req->allow_tls_errors &= sip_dialog_allows_exception(sip, dlg);
 +	if (req->tp == SIP_TRANSP_TLS)
 +		req->tls_identity = sip_dialog_identity(dlg, req->host,
 +							route->port);
++	if (req->tls_identity && str_casecmp(req->host, req->tls_identity))
++		req->allow_tls_errors = false;
 +	err = sip_request_send(req, sip, route);
  
  out:
  	mem_deref(mb);
+@@ -960,6 +1070,30 @@ out:
+ }
+ 
+ 
++/* Transfer a sent re-INVITE to an ACK-only owner. A request still
++ * resolving DNS has no transaction and can simply be destroyed. */
++int sip_request_retire_invite(struct sip_request **owner,
++			      struct sip_request *req, sip_resp_h *resph,
++			      void *arg)
++{
++	if (!owner || *owner || !req || !req->reqp || !req->ct ||
++	    !req->stateful || req->canceled || !resph ||
++	    str_cmp(req->met, "INVITE"))
++		return EINVAL;
++
++	*req->reqp = NULL;
++	req->reqp = owner;
++	*owner = req;
++	req->sendh = NULL;
++	req->resph = resph;
++	req->arg = arg;
++	req->canceled = true;
++	req->retired_invite = true;
++	sip_ctrans_retire_invite(req->ct);
++	return 0;
++}
++
++
+ /**
+  * Cancel a pending SIP Request
+  *
+@@ -994,6 +1128,20 @@ bool sip_request_provrecv(const struct sip_request *req)
+ }
+ 
+ 
++/* An old REGISTER can be awaiting a DNS lookup, a challenge, or a final
++ * response. Never let that registration client construct an Expires: 0
++ * request using the Contact address of the replacement network. */
++void sip_request_retire_registers(struct sip *sip)
++{
++	struct le *le;
++	LIST_FOREACH(&sip->reql, le) {
++		struct sip_request *req = le->data;
++		if (!str_cmp(req->met, "REGISTER"))
++			req->retired_register = true;
++	}
++}
++
++
+ void sip_request_close(struct sip *sip)
+ {
+ 	if (!sip)
 diff --git a/src/sip/sip.c b/src/sip/sip.c
-index 9e5649c..dd56b10 100644
+index 9e5649c..d9fa219 100644
 --- a/src/sip/sip.c
 +++ b/src/sip/sip.c
 @@ -82,6 +82,7 @@ static void destructor(void *arg)
@@ -727,14 +1137,14 @@ index 9e5649c..dd56b10 100644
  	mem_deref(sip->dnsc);
  	mem_deref(sip->stun);
  
-@@ -174,6 +175,29 @@ int sip_alloc(struct sip **sipp, struct dnsc *dnsc, uint32_t ctsz,
+@@ -174,6 +175,30 @@ int sip_alloc(struct sip **sipp, struct dnsc *dnsc, uint32_t ctsz,
  }
  
  
 +/* Keep a locally configured outbound hop independent of the dialog's
 + * remote target and the server-provided Record-Route set. */
 +int sip_set_outbound_hop(struct sip *sip, const char *hop, bool proxy,
-+			 sip_route_h *routeh, void *arg)
++			 bool allow_tls_errors, sip_route_h *routeh, void *arg)
 +{
 +	struct pl pl;
 +	int err;
@@ -748,6 +1158,7 @@ index 9e5649c..dd56b10 100644
 +	if (err)
 +		return err;
 +	sip->explicit_proxy = proxy;
++	sip->allow_tls_errors = allow_tls_errors;
 +	sip->routeh = routeh;
 +	sip->route_arg = arg;
 +	return 0;
@@ -757,35 +1168,97 @@ index 9e5649c..dd56b10 100644
  /**
   * Close the SIP stack instance
   *
+@@ -214,8 +239,17 @@ int sip_send_conn(struct sip *sip, void *sock, enum sip_transp tp,
+ 		  const struct sa *dst, char *host, struct mbuf *mb,
+ 		  sip_conn_h *connh, void *arg)
+ {
+-	return sip_transp_send(NULL, sip, sock, tp, dst, host, mb, connh, NULL,
+-			       arg);
++	struct sip_target target = {.host = host};
++	return sip_transp_send(NULL, sip, sock, tp, dst, target, mb, connh,
++			       NULL, arg);
++}
++
++
++int sip_send_target(struct sip *sip, enum sip_transp tp, const struct sa *dst,
++		    struct sip_target target, struct mbuf *mb)
++{
++	return sip_transp_send(NULL, sip, NULL, tp, dst, target, mb, NULL,
++			       NULL, NULL);
+ }
+ 
+ 
+@@ -233,8 +267,7 @@ int sip_send_conn(struct sip *sip, void *sock, enum sip_transp tp,
+ int sip_send(struct sip *sip, void *sock, enum sip_transp tp,
+ 	     const struct sa *dst, struct mbuf *mb)
+ {
+-	return sip_transp_send(NULL, sip, sock, tp, dst, NULL, mb, NULL, NULL,
+-			       NULL);
++	return sip_send_conn(sip, sock, tp, dst, NULL, mb, NULL, NULL);
+ }
+ 
+ 
 diff --git a/src/sip/sip.h b/src/sip/sip.h
-index 9f19383..da6a331 100644
+index 9f19383..34ade27 100644
 --- a/src/sip/sip.h
 +++ b/src/sip/sip.h
-@@ -19,6 +19,11 @@ struct sip {
+@@ -19,6 +19,12 @@ struct sip {
  	struct stun *stun;
  	struct websock *websock;
  	char *software;
 +	char *hop;
 +	struct uri hop_uri;
 +	bool explicit_proxy;
++	bool allow_tls_errors;
 +	sip_route_h *routeh;
 +	void *route_arg;
  	sip_exit_h *exith;
  	sip_trace_h *traceh;
  	void *arg;
-@@ -80,6 +85,8 @@ int  sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+@@ -47,6 +53,7 @@ struct sip_keepalive {
+ 
+ /* request */
+ void sip_request_close(struct sip *sip);
++void sip_request_retire_registers(struct sip *sip);
+ 
+ 
+ /* ctrans */
+@@ -54,10 +61,11 @@ struct sip_ctrans;
+ 
+ int  sip_ctrans_request(struct sip_ctrans **ctp, struct sip *sip,
+ 			enum sip_transp tp, const struct sa *dst, char *met,
+-			char *branch, char *host, struct mbuf *mb,
++			char *branch, struct sip_target target, struct mbuf *mb,
+ 			sip_conn_h *connh,
+ 			sip_resp_h *resph, void *arg);
+ int  sip_ctrans_cancel(struct sip_ctrans *ct);
++void sip_ctrans_retire_invite(struct sip_ctrans *ct);
+ int  sip_ctrans_init(struct sip *sip, uint32_t sz);
+ int  sip_ctrans_debug(struct re_printf *pf, const struct sip *sip);
+ 
+@@ -74,12 +82,15 @@ typedef void(sip_transp_h)(int err, void *arg);
+ 
+ int  sip_transp_init(struct sip *sip, uint32_t sz);
+ int  sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+-		     enum sip_transp tp, const struct sa *dst, char *host,
++		     enum sip_transp tp, const struct sa *dst,
++		     struct sip_target target,
+ 		     struct mbuf *mb, sip_conn_h *connh, sip_transp_h *transph,
+ 		     void *arg);
  bool sip_transp_supported(struct sip *sip, enum sip_transp tp, int af);
  const char *sip_transp_srvid(enum sip_transp tp);
  bool sip_transp_reliable(enum sip_transp tp);
-+char *sip_verified_identity(const struct sip_msg *msg);
++char *sip_tls_identity(const struct sip_msg *msg);
 +bool sip_same_tls_flow(struct sip *sip, const struct sa *peer, char *identity);
  int  sip_transp_debug(struct re_printf *pf, const struct sip *sip);
  
  
-@@ -87,6 +94,10 @@ int  sip_transp_debug(struct re_printf *pf, const struct sip *sip);
+@@ -87,6 +98,12 @@ int  sip_transp_debug(struct re_printf *pf, const struct sip *sip);
  int  sip_dialog_encode(struct mbuf *mb, struct sip_dialog *dlg, uint32_t cseq,
  		       const char *met);
  const struct uri *sip_dialog_route(const struct sip_dialog *dlg);
++bool sip_dialog_allows_exception(const struct sip *sip,
++				 const struct sip_dialog *dlg);
 +unsigned sip_dialog_path(struct sip *sip, const struct sip_dialog *dlg,
 +			 struct sa *peer);
 +char *sip_dialog_identity(const struct sip_dialog *dlg, const char *host,
@@ -794,28 +1267,34 @@ index 9f19383..da6a331 100644
  
  
 diff --git a/src/sip/transp.c b/src/sip/transp.c
-index 8c3c3f6..f713f4c 100644
+index 8c3c3f6..b97c023 100644
 --- a/src/sip/transp.c
 +++ b/src/sip/transp.c
-@@ -35,6 +35,7 @@
+@@ -35,6 +35,8 @@
  enum {
  	TCP_ACCEPT_TIMEOUT    = 32,
  	TCP_IDLE_TIMEOUT      = 900,
++	TCP_DRAIN_TIMEOUT     = 6,
 +	TCP_REG_IDLE_LIMIT    = 3600,
  	TCP_KEEPALIVE_TIMEOUT = 10,
  	TCP_KEEPALIVE_INTVAL  = 120,
  	TCP_BUFSIZE_MAX       = 65536,
-@@ -81,6 +82,9 @@ struct sip_conn {
+@@ -81,7 +83,14 @@ struct sip_conn {
  	struct mbuf *mb;
  	struct sip *sip;
  	uint32_t ka_interval;
 +	bool ka_one_way;
 +	uint64_t reg_idle_until;
 +	char *tls_host;
++	bool allow_tls_errors;
++	bool cert_checked;
++	bool cert_error;
  	bool established;
++	bool draining;
  
  	enum sip_transp tp;
-@@ -130,6 +134,7 @@ static void conn_destructor(void *arg)
+ 	struct websock_conn *websock_conn;
+@@ -130,6 +139,7 @@ static void conn_destructor(void *arg)
  
  	tmr_cancel(&conn->tmr_ka);
  	tmr_cancel(&conn->tmr);
@@ -823,11 +1302,11 @@ index 8c3c3f6..f713f4c 100644
  	list_flush(&conn->kal);
  	list_flush(&conn->ql);
  	hash_unlink(&conn->he);
-@@ -222,8 +227,17 @@ static struct le *transp_apply_all(struct sip *sip, enum sip_transp tp, int af,
+@@ -222,8 +232,34 @@ static struct le *transp_apply_all(struct sip *sip, enum sip_transp tp, int af,
  }
  
  
-+char *sip_verified_identity(const struct sip_msg *msg)
++char *sip_tls_identity(const struct sip_msg *msg)
 +{
 +	if (!msg || !msg->sock || msg->tp != SIP_TRANSP_TLS)
 +		return NULL;
@@ -836,29 +1315,51 @@ index 8c3c3f6..f713f4c 100644
 +}
 +
 +
++bool sip_tls_verified(const struct sip_msg *msg)
++{
++#ifdef USE_TLS
++	if (!msg || !msg->sock || msg->tp != SIP_TRANSP_TLS)
++		return false;
++	const struct sip_conn *conn = msg->sock;
++	return conn->established && !conn->draining &&
++		conn->sc && conn->tls_host &&
++		(!conn->allow_tls_errors || conn->cert_checked) &&
++		!conn->cert_error && !tls_peer_verify(conn->sc);
++#else
++	(void) msg;
++	return false;
++#endif
++}
++
++
  static struct sip_conn *conn_find(struct sip *sip, const struct sa *paddr,
 -				  bool secure)
-+				  bool secure, const char *host)
++				  bool secure, struct sip_target target)
  {
  	struct le *le;
  
-@@ -235,6 +249,9 @@ static struct sip_conn *conn_find(struct sip *sip, const struct sa *paddr,
+@@ -233,8 +269,13 @@ static struct sip_conn *conn_find(struct sip *sip, const struct sa *paddr,
  
+ 		struct sip_conn *conn = le->data;
+ 
++		if (conn->draining)
++			continue;
  		if (secure && !conn->sc)
  			continue;
-+		if (secure && host &&
-+		    (!conn->tls_host || str_casecmp(conn->tls_host, host)))
++		if (secure && (conn->allow_tls_errors != target.allow_tls_errors ||
++		    !conn->tls_host || str_casecmp(conn->tls_host, target.host)))
 +			continue;
  
  		if (!secure && conn->sc)
  			continue;
-@@ -249,6 +266,15 @@ static struct sip_conn *conn_find(struct sip *sip, const struct sa *paddr,
+@@ -249,6 +290,16 @@ static struct sip_conn *conn_find(struct sip *sip, const struct sa *paddr,
  }
  
  
 +bool sip_same_tls_flow(struct sip *sip, const struct sa *peer, char *identity)
 +{
-+	struct sip_conn *conn = conn_find(sip, peer, true, identity);
++	struct sip_target target = {identity, sip->allow_tls_errors};
++	struct sip_conn *conn = conn_find(sip, peer, true, target);
 +	/* The identity string is allocated per connection. The dialog holds
 +	 * a reference to that exact allocation until its destruction. */
 +	return conn && conn->established && conn->tls_host == identity;
@@ -868,7 +1369,26 @@ index 8c3c3f6..f713f4c 100644
  static struct sip_conn *ws_conn_find(struct sip *sip, const struct sa *paddr,
  				     enum sip_transp tp)
  {
-@@ -306,6 +332,19 @@ static void conn_close(struct sip_conn *conn, int err)
+@@ -261,6 +312,8 @@ static struct sip_conn *ws_conn_find(struct sip *sip, const struct sa *paddr,
+ 
+ 		struct sip_conn *conn = le->data;
+ 
++		if (conn->draining)
++			continue;
+ 		/* if (tp != conn->tp)
+ 		   continue; */
+ 
+@@ -278,6 +331,9 @@ static void conn_close(struct sip_conn *conn, int err)
+ {
+ 	struct le *le;
+ 
++	if (conn->draining)
++		err = ENETRESET;
++	conn->established = false;
+ 	conn->websock_conn = mem_deref(conn->websock_conn);
+ 
+ 	conn->sc = mem_deref(conn->sc);
+@@ -306,6 +362,19 @@ static void conn_close(struct sip_conn *conn, int err)
  static void conn_tmr_handler(void *arg)
  {
  	struct sip_conn *conn = arg;
@@ -878,7 +1398,7 @@ index 8c3c3f6..f713f4c 100644
 +	 * binding reach its normal refresh (at 90%) on an otherwise quiet
 +	 * flow. Only an accepted REGISTER grants more time, never a ping.
 +	 * EOF, write errors and Outbound pong timeouts remain immediate. */
-+	if (conn->ka_one_way && conn->kal.head &&
++	if (!conn->draining && conn->ka_one_way && conn->kal.head &&
 +	    tmr_isrunning(&conn->tmr_ka) && now < conn->reg_idle_until) {
 +		tmr_start(&conn->tmr, MIN(TCP_IDLE_TIMEOUT * 1000ULL,
 +					  conn->reg_idle_until - now),
@@ -888,11 +1408,11 @@ index 8c3c3f6..f713f4c 100644
  
  	conn_close(conn, ETIMEDOUT);
  	mem_deref(conn);
-@@ -318,10 +357,12 @@ static void conn_keepalive_handler(void *arg)
+@@ -318,10 +387,12 @@ static void conn_keepalive_handler(void *arg)
  	struct mbuf mb;
  	int err;
  
-+	if (!conn->kal.head)
++	if (conn->draining || !conn->kal.head)
 +		return;
  	mb.buf  = crlfcrlf;
  	mb.size = sizeof(crlfcrlf);
@@ -902,7 +1422,7 @@ index 8c3c3f6..f713f4c 100644
  
  	err = tcp_send(conn->tc, &mb);
  	if (err) {
-@@ -330,8 +371,9 @@ static void conn_keepalive_handler(void *arg)
+@@ -330,8 +401,9 @@ static void conn_keepalive_handler(void *arg)
  		return;
  	}
  
@@ -914,7 +1434,7 @@ index 8c3c3f6..f713f4c 100644
  	tmr_start(&conn->tmr_ka, sip_keepalive_wait(conn->ka_interval),
  		  conn_keepalive_handler, conn);
  }
-@@ -385,9 +427,6 @@ static void sip_recv(struct sip *sip, const struct sip_msg *msg,
+@@ -385,9 +457,6 @@ static void sip_recv(struct sip *sip, const struct sip_msg *msg,
  	}
  
  	if (msg->req) {
@@ -924,7 +1444,7 @@ index 8c3c3f6..f713f4c 100644
  		if (!pl_strcmp(&msg->met, "CANCEL"))
  			(void)sip_reply(sip, msg,
  					481, "Transaction Does Not Exist");
-@@ -395,11 +434,6 @@ static void sip_recv(struct sip *sip, const struct sip_msg *msg,
+@@ -395,11 +464,6 @@ static void sip_recv(struct sip *sip, const struct sip_msg *msg,
  			(void)sip_reply(sip, msg,
  					501, "Not Implemented");
  	}
@@ -936,17 +1456,88 @@ index 8c3c3f6..f713f4c 100644
  }
  
  
-@@ -780,10 +814,18 @@ static int conn_send(struct sip_connqent **qentp, struct sip *sip, bool secure,
- 	(void) host;
+@@ -496,8 +560,9 @@ static void tcp_recv_handler(struct mbuf *mb, void *arg)
+ 
+ 		if (!memcmp(mbuf_buf(conn->mb), "\r\n", 2)) {
+ 
+-			tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000,
+-				  conn_tmr_handler, conn);
++			if (!conn->draining)
++				tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000,
++					  conn_tmr_handler, conn);
+ 
+ 			conn->mb->pos += 2;
+ 
+@@ -548,8 +613,9 @@ static void tcp_recv_handler(struct mbuf *mb, void *arg)
+ 			break;
+ 		}
+ 
+-		tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000,
+-			  conn_tmr_handler, conn);
++		if (!conn->draining)
++			tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000,
++				  conn_tmr_handler, conn);
+ 
+ 		end = conn->mb->end;
+ 
+@@ -559,7 +625,11 @@ static void tcp_recv_handler(struct mbuf *mb, void *arg)
+ 		msg->dst = conn->laddr;
+ 		msg->tp = conn->sc ? SIP_TRANSP_TLS : SIP_TRANSP_TCP;
+ 
+-		sip_recv(conn->sip, msg, 0);
++		/* Complete transactions and existing dialogs, including BYE
++		 * and ACK. Do not create a new dialog on a retired network. */
++		if (!conn->draining || !msg->req || pl_isset(&msg->to.tag) ||
++		    !pl_strcmp(&msg->met, "CANCEL"))
++			sip_recv(conn->sip, msg, 0);
+ 		mem_deref(msg);
+ 
+ 		if (end <= conn->mb->end) {
+@@ -767,8 +837,23 @@ static uint32_t get_hash_of_fromhdr(struct mbuf *mb)
  #endif
  
--	conn = conn_find(sip, dst, secure);
+ 
++#ifdef USE_TLS
++static int allow_certificate_error(int ok, void *arg)
++{
++	struct sip_conn *conn = arg;
++	/* A later successful check must never erase an earlier failure at
++	 * another depth. Only a fully verified peer can push trusted MWI. */
++	conn->cert_checked = true;
++	if (!ok)
++		conn->cert_error = true;
++	return 1;
++}
++#endif
++
++
+ static int conn_send(struct sip_connqent **qentp, struct sip *sip, bool secure,
+-		     const struct sa *dst, char *host, struct mbuf *mb,
++		     const struct sa *dst, struct sip_target target,
++		     struct mbuf *mb,
+ 		     sip_conn_h *connh, sip_transp_h *transph, void *arg)
+ {
+ 	struct sip_conn *conn, *new_conn = NULL;
+@@ -776,14 +861,24 @@ static int conn_send(struct sip_connqent **qentp, struct sip *sip, bool secure,
+ 	struct sip_connqent *qent;
+ 	int err = 0;
+ 
+-#ifndef USE_TLS
+-	(void) host;
+-#endif
 +	/* A reply can use its original socket directly. A new TLS lookup
 +	 * always requires the request's certificate verification identity. */
-+	if (secure && !str_isset(host))
++	if (secure && !str_isset(target.host))
 +		return EINVAL;
 +
-+	conn = conn_find(sip, dst, secure, host);
++	/* Check the actual TLS destination too, including cached sends. */
++	if (target.allow_tls_errors && (!secure || !sip->allow_tls_errors ||
++	    pl_strcasecmp(&sip->hop_uri.host, target.host) ||
++	    (sip->hop_uri.port && sip->hop_uri.port != sa_port(dst))))
++		return EACCES;
+ 
+-	conn = conn_find(sip, dst, secure);
++	conn = conn_find(sip, dst, secure, target);
  	if (conn) {
 -		if (connh)
 +		if (connh) {
@@ -957,18 +1548,120 @@ index 8c3c3f6..f713f4c 100644
  
  		if (!conn->established)
  			goto enqueue;
-@@ -882,7 +924,9 @@ static int conn_send(struct sip_connqent **qentp, struct sip *sip, bool secure,
+@@ -882,7 +977,14 @@ static int conn_send(struct sip_connqent **qentp, struct sip *sip, bool secure,
  				goto out;
  		}
  
 -		err |= tls_set_verify_server(conn->sc, host);
-+		err = tls_set_verify_server(conn->sc, host);
++		conn->allow_tls_errors = target.allow_tls_errors;
++		if (target.allow_tls_errors)
++			err = tls_set_verify_server_handler(conn->sc,
++				target.host, allow_certificate_error, conn);
++		else
++			err = tls_set_verify_server(conn->sc, target.host);
 +		if (!err)
-+			err = str_dup(&conn->tls_host, host);
++			err = str_dup(&conn->tls_host, target.host);
  		if (err)
  			goto out;
  	}
-@@ -2046,8 +2090,16 @@ int  sip_keepalive_tcp(struct sip_keepalive *ka, struct sip_conn *conn,
+@@ -987,7 +1089,9 @@ static void websock_recv_handler(const struct websock_hdr *hdr,
+ 	if (mb->end <= 4)
+ 		return;
+ 
+-	tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000, conn_tmr_handler, conn);
++	if (!conn->draining)
++		tmr_start(&conn->tmr, TCP_IDLE_TIMEOUT * 1000,
++			  conn_tmr_handler, conn);
+ 
+ 	start = mb->pos;
+ 
+@@ -1574,6 +1678,26 @@ int sip_transp_add_ccert(struct sip *sip, const struct uri *uri,
+ }
+ 
+ 
++/* A message or server transaction can still reference its original
++ * socket. Keep the pool's owning reference until conn_close unlinks it,
++ * then release exactly once on EOF or the bounded drain timer. This also
++ * lets a pending BYE finish and a response use its original socket. New
++ * requests never select these connections. Repeated resets do not extend
++ * the deadline, and final SIP teardown still owns the whole hash. */
++static bool drain_connection(struct le *le, void *arg)
++{
++	struct sip_conn *conn = le->data;
++	(void)arg;
++	if (!conn->draining) {
++		conn->draining = true;
++		tmr_cancel(&conn->tmr_ka);
++		tmr_start(&conn->tmr, TCP_DRAIN_TIMEOUT * 1000,
++			  conn_tmr_handler, conn);
++	}
++	return false;
++}
++
++
+ /**
+  * Flush all transports of a SIP stack instance
+  *
+@@ -1584,14 +1708,16 @@ void sip_transp_flush(struct sip *sip)
+ 	if (!sip)
+ 		return;
+ 
+-	hash_flush(sip->ht_conn);
++	sip_request_retire_registers(sip);
++	hash_apply(sip->ht_conn, drain_connection, NULL);
+ 	hash_flush(sip->ht_conncfg);
+ 	list_flush(&sip->transpl);
+ }
+ 
+ 
+ int sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+-		    enum sip_transp tp, const struct sa *dst, char *host,
++		    enum sip_transp tp, const struct sa *dst,
++		    struct sip_target target,
+ 		    struct mbuf *mb, sip_conn_h *connh, sip_transp_h *transph,
+ 		    void *arg)
+ {
+@@ -1617,8 +1743,11 @@ int sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+ 		if (err)
+ 			return err;
+ 
+-		if (connh)
+-			connh(&laddr, dst, mb, arg);
++		if (connh) {
++			err = connh(&laddr, dst, mb, arg);
++			if (err)
++				return err;
++		}
+ 
+ 		if (!sock) {
+ 			transp = transp_find(sip, tp, sa_af(&dsttmp), &dsttmp);
+@@ -1652,7 +1781,7 @@ int sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+ 			err = tcp_send(conn->tc, mb);
+ 		}
+ 		else
+-			err = conn_send(qentp, sip, secure, &dsttmp, host, mb,
++			err = conn_send(qentp, sip, secure, &dsttmp, target, mb,
+ 					connh, transph, arg);
+ 		break;
+ 
+@@ -1685,8 +1814,8 @@ int sip_transp_send(struct sip_connqent **qentp, struct sip *sip, void *sock,
+ 			}
+ 		}
+ 		else {
+-			err = ws_conn_send(qentp, sip, secure, &dsttmp, host,
+-					   mb, transph, arg);
++			err = ws_conn_send(qentp, sip, secure, &dsttmp,
++					   target.host, mb, transph, arg);
+ 			if (err) {
+ 				re_fprintf(stderr, "ws_conn_send failed"
+ 					   " (%m)\n", err);
+@@ -2041,13 +2170,21 @@ int  sip_keepalive_tcp(struct sip_keepalive *ka, struct sip_conn *conn,
+ 	if (!ka || !conn)
+ 		return EINVAL;
+ 
+-	if (!conn->tc || !conn->established)
++	if (!conn->tc || !conn->established || conn->draining)
+ 		return ENOTCONN;
  
  	list_append(&conn->kal, &ka->le, ka);
  
@@ -1174,7 +1867,7 @@ index 390b5c0..213b9bd 100644
  	if (sub->refer) {
  
 diff --git a/src/sipreg/reg.c b/src/sipreg/reg.c
-index be754fb..6ed2f25 100644
+index be754fb..6b46c67 100644
 --- a/src/sipreg/reg.c
 +++ b/src/sipreg/reg.c
 @@ -32,6 +32,8 @@ struct sipreg {
@@ -1235,11 +1928,11 @@ index be754fb..6ed2f25 100644
  
 -	if (!sip_msg_hdr_has_value(msg, SIP_HDR_REQUIRE, "outbound"))
 +	if (reg->terminated || !reg->registered || !reg->expires)
-+		return;
+ 		return;
 +	err = sip_send(reg->sip, NULL, SIP_TRANSP_UDP, &reg->registrar, &mb);
 +	if (err) {
 +		keepalive_handler(err, reg);
- 		return;
++		return;
 +	}
 +	tmr_start(&reg->udp_ping, 22000 + rand_u16() % 3001,
 +		  udp_ping_handler, reg);
@@ -1291,7 +1984,22 @@ index be754fb..6ed2f25 100644
  
  	return true;
  }
-@@ -282,21 +320,43 @@ static void response_handler(int err, const struct sip_msg *msg, void *arg)
+@@ -272,6 +310,14 @@ static void response_handler(int err, const struct sip_msg *msg, void *arg)
+ 	struct sipreg *reg = arg;
+ 	uint16_t last_scode = reg->ls.last_scode;
+ 
++	/* A pending refresh may have held the last reference across a
++	 * network change. Its old Contact must never be rebuilt on the
++	 * new connection, even if the previous binding was still valid. */
++	if (reg->terminated && err == ENETRESET) {
++		mem_deref(reg);
++		return;
++	}
++
+ 	reg->wait = failwait(reg->failc + 1);
+ 	if (err || !msg || sip_request_loops(&reg->ls, msg->scode)) {
+ 		reg->failc++;
+@@ -282,21 +328,43 @@ static void response_handler(int err, const struct sip_msg *msg, void *arg)
  		return;
  	}
  	else if (msg->scode < 300) {
@@ -1339,7 +2047,7 @@ index be754fb..6ed2f25 100644
  		goto out;
  	}
  
-@@ -530,6 +590,7 @@ void sipreg_unregister(struct sipreg *reg)
+@@ -530,6 +598,7 @@ void sipreg_unregister(struct sipreg *reg)
  		return;
  
  	reg->expires = 0;
@@ -1348,26 +2056,31 @@ index be754fb..6ed2f25 100644
  	err = sipreg_send(reg);
  	if (err)
 diff --git a/src/sipsess/ack.c b/src/sipsess/ack.c
-index 9d2fe33..c3344fa 100644
+index 9d2fe33..6e594fb 100644
 --- a/src/sipsess/ack.c
 +++ b/src/sipsess/ack.c
-@@ -25,6 +25,7 @@ struct sipsess_ack {
+@@ -24,7 +24,10 @@ struct sipsess_ack {
+ 	struct sa dst;
  	struct sip_request *req;
  	struct sip_dialog *dlg;
++	struct sipsess_sock *sock;
++	struct sip_auth *auth;
  	struct mbuf *mb;
-+	char *identity;
++	struct sip_target target;
  	enum sip_transp tp;
  	uint32_t cseq;
  };
-@@ -39,6 +40,7 @@ static void destructor(void *arg)
+@@ -38,7 +41,9 @@ static void destructor(void *arg)
+ 	tmr_cancel(&ack->tmr);
  	mem_deref(ack->req);
  	mem_deref(ack->dlg);
++	mem_deref(ack->auth);
  	mem_deref(ack->mb);
-+	mem_deref(ack->identity);
++	mem_deref(ack->target.host);
  }
  
  
-@@ -50,22 +52,19 @@ static void tmr_handler(void *arg)
+@@ -50,22 +55,21 @@ static void tmr_handler(void *arg)
  }
  
  
@@ -1375,7 +2088,8 @@ index 9d2fe33..c3344fa 100644
 -			const struct sa *dst, struct mbuf *mb,
 -			struct mbuf **contp, void *arg)
 +static void packet_handler(enum sip_transp tp, const struct sa *dst,
-+			   char *identity, struct mbuf *packet, void *arg)
++			   struct sip_target target, struct mbuf *packet,
++			   void *arg)
  {
  	struct sipsess_ack *ack = arg;
 -	(void)src;
@@ -1383,9 +2097,10 @@ index 9d2fe33..c3344fa 100644
  
  	mem_deref(ack->mb);
 -	ack->mb = mem_ref(mb);
-+	mem_deref(ack->identity);
++	mem_deref(ack->target.host);
 +	ack->mb = mem_ref(packet);
-+	ack->identity = mem_ref(identity);
++	ack->target = target;
++	ack->target.host = mem_ref(target.host);
  	ack->dst = *dst;
  	ack->tp  = tp;
  
@@ -1395,7 +2110,7 @@ index 9d2fe33..c3344fa 100644
  }
  
  
-@@ -97,8 +96,8 @@ int sipsess_ack(struct sipsess_sock *sock, struct sip_dialog *dlg,
+@@ -97,8 +101,8 @@ int sipsess_ack(struct sipsess_sock *sock, struct sip_dialog *dlg,
  	ack->dlg  = mem_ref(dlg);
  	ack->cseq = cseq;
  
@@ -1406,7 +2121,66 @@ index 9d2fe33..c3344fa 100644
  			    "%s%s%s"
  			    "Content-Length: %zu\r\n"
  			    "\r\n"
-@@ -145,5 +144,9 @@ int sipsess_ack_again(struct sipsess_sock *sock, const struct sip_msg *msg)
+@@ -120,6 +124,58 @@ int sipsess_ack(struct sipsess_sock *sock, struct sip_dialog *dlg,
+ }
+ 
+ 
++/* A CANCEL may race with success. Match the transaction, dialog and
++ * original CSeq, then cache a normal ACK for subsequent retransmissions.
++ * Never apply an obsolete answer or update the live dialog's target. */
++static void late_response(int err, const struct sip_msg *msg, void *arg)
++{
++	struct sipsess_ack *ack = arg;
++
++	if (msg && msg->scode < 200)
++		return;
++
++	if (!err && msg && msg->scode / 100 == 2 &&
++	    msg->cseq.num == ack->cseq && sip_dialog_cmp(ack->dlg, msg))
++		(void)sipsess_ack(ack->sock, ack->dlg, ack->cseq,
++				  ack->auth, NULL, NULL);
++
++	mem_deref(ack);
++}
++
++
++void sipsess_retire_reinvite(struct sipsess *sess)
++{
++	struct sipsess_ack *ack;
++
++	if (!sess->req)
++		return;
++
++	/* The socket flushes ht_ack on shutdown. Keep no reference to the
++	 * session, its callbacks or the socket itself. A late provisional
++	 * response may restart the transaction timer, never this deadline. */
++	ack = mem_zalloc(sizeof(*ack), destructor);
++	if (!ack) {
++		sess->req = mem_deref(sess->req);
++		return;
++	}
++
++	ack->sock = sess->sock;
++	ack->dlg = mem_ref(sess->dlg);
++	ack->auth = mem_ref(sess->auth);
++	ack->cseq = sip_dialog_lseqinv(sess->dlg);
++	hash_append(ack->sock->ht_ack,
++		    hash_joaat_str(sip_dialog_callid(ack->dlg)),
++		    &ack->he, ack);
++	tmr_start(&ack->tmr, 64 * SIP_T1, tmr_handler, ack);
++
++	if (sip_request_retire_invite(&ack->req, sess->req,
++				      late_response, ack)) {
++		mem_deref(ack);
++		sess->req = mem_deref(sess->req);
++	}
++}
++
++
+ static bool cmp_handler(struct le *le, void *arg)
+ {
+ 	struct sipsess_ack *ack = le->data;
+@@ -145,5 +201,9 @@ int sipsess_ack_again(struct sipsess_sock *sock, const struct sip_msg *msg)
  	if (!ack)
  		return ENOENT;
  
@@ -1414,8 +2188,8 @@ index 9d2fe33..c3344fa 100644
 +	if (!ack->mb)
 +		return EAGAIN;  /* first ACK still resolving */
 +
-+	return sip_send_conn(sock->sip, NULL, ack->tp, &ack->dst,
-+			     ack->identity, ack->mb, NULL, NULL);
++	return sip_send_target(sock->sip, ack->tp, &ack->dst, ack->target,
++			       ack->mb);
  }
 diff --git a/src/sipsess/close.c b/src/sipsess/close.c
 index b680a9a..91194a2 100644
@@ -1488,26 +2262,51 @@ index b680a9a..91194a2 100644
 +	return err;
  }
 diff --git a/src/sipsess/modify.c b/src/sipsess/modify.c
-index ce33605..07bc460 100644
+index ce33605..1258cf0 100644
 --- a/src/sipsess/modify.c
 +++ b/src/sipsess/modify.c
-@@ -18,11 +18,41 @@
+@@ -18,11 +18,66 @@
  #include "sipsess.h"
  
  
++bool sipsess_can_watch_modify(const struct sipsess *sess)
++{
++	return sess && !sess->terminated && sess->established &&
++		!sess->modifyh && !sess->req && !sess->tmr.th &&
++		!sess->replyl.head && sess->neg_state == SDP_NEG_DONE;
++}
++
++
 +/* Observe one established re-INVITE, after authentication, glare retries,
 + * answer processing and ACK. Do not consume another request's response. */
 +int sipsess_watch_modify(struct sipsess *sess, sip_resp_h *handler, void *arg)
 +{
 +	if (!sess || sess->terminated)
 +		return EINVAL;
-+	if (handler && (!sess->established || sess->modifyh || sess->req ||
-+			sess->tmr.th || sess->replyl.head ||
-+			sess->neg_state != SDP_NEG_DONE))
++	if (handler && !sipsess_can_watch_modify(sess))
 +		return EBUSY;
 +	sess->modifyh = handler;
 +	sess->modify_arg = arg;
++	sess->modify_challenges = 0;
 +	return 0;
++}
++
++
++/* Only the owner of a watched local offer can abandon it when its
++ * transport disappears. The next attempt gets a fresh CSeq and branch. */
++void sipsess_abort_modify(struct sipsess *sess, sip_resp_h *handler, void *arg)
++{
++	if (!sess || sess->terminated || !handler ||
++	    sess->modifyh != handler || sess->modify_arg != arg)
++		return;
++	sess->modifyh = NULL;
++	sess->modify_arg = NULL;
++	tmr_cancel(&sess->tmr);
++	sipsess_retire_reinvite(sess);
++	sess->desc = mem_deref(sess->desc);
++	sess->modify_pending = false;
++	if (sess->neg_state == SDP_NEG_LOCAL_OFFER)
++		sess->neg_state = SDP_NEG_DONE;
 +}
 +
 +
@@ -1534,7 +2333,7 @@ index ce33605..07bc460 100644
  }
  
  
-@@ -32,7 +62,7 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
+@@ -32,7 +87,7 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
  	struct sipsess *sess = arg;
  	const struct sip_hdr *hdr;
  	struct mbuf *desc = NULL;
@@ -1543,7 +2342,7 @@ index ce33605..07bc460 100644
  
  	if (!msg || err || sip_request_loops(&sess->ls, msg->scode))
  		goto out;
-@@ -46,7 +76,11 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
+@@ -46,7 +101,11 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
  
  		(void)sip_dialog_update(sess->dlg, msg);
  
@@ -1556,7 +2355,7 @@ index ce33605..07bc460 100644
  			if (sess->neg_state == SDP_NEG_LOCAL_OFFER) {
  				sess->neg_state = SDP_NEG_DONE;
  				err = sess->answerh(msg, sess->arg);
-@@ -55,17 +89,16 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
+@@ -55,17 +114,16 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
  				sess->neg_state = SDP_NEG_REMOTE_OFFER;
  				err = sess->offerh(&desc, msg, sess->arg);
  			}
@@ -1581,7 +2380,28 @@ index ce33605..07bc460 100644
  		    && mbuf_get_left(desc))
  		    	sess->neg_state = SDP_NEG_DONE;
  
-@@ -114,6 +147,20 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
+@@ -81,6 +139,20 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
+ 
+ 		case 401:
+ 		case 407:
++			if (sess->modifyh) {
++				bool proxy = msg->scode == 407;
++				uint8_t bit = proxy ? 2 : 1;
++				/* Network changes can invalidate the nonce
++				 * from the initial INVITE. Rebuild it once. */
++				if ((sess->modify_challenges & bit) ||
++				    !sip_msg_hdr(msg, proxy ?
++					    SIP_HDR_PROXY_AUTHENTICATE :
++					    SIP_HDR_WWW_AUTHENTICATE))
++					break;
++				if (!sess->modify_challenges)
++					sip_auth_reset(sess->auth);
++				sess->modify_challenges |= bit;
++			}
+ 			err = sip_auth_authenticate(sess->auth, msg);
+ 			if (err) {
+ 				err = (err == EAUTH) ? 0 : err;
+@@ -114,6 +186,20 @@ static void reinvite_resp_handler(int err, const struct sip_msg *msg,
  		}
  	}
   out:
@@ -1603,19 +2423,20 @@ index ce33605..07bc460 100644
  		mem_deref(sess);
  	else if (err == ETIMEDOUT)
 diff --git a/src/sipsess/sipsess.h b/src/sipsess/sipsess.h
-index 591bf03..75cb91f 100644
+index 591bf03..28bab20 100644
 --- a/src/sipsess/sipsess.h
 +++ b/src/sipsess/sipsess.h
-@@ -33,6 +33,8 @@ struct sipsess {
+@@ -33,6 +33,9 @@ struct sipsess {
  	sipsess_close_h *closeh;
  	sipsess_redirect_h *redirecth;
  	sipsess_prack_h *prackh;
 +	sip_resp_h *modifyh;
 +	void *modify_arg;
++	uint8_t modify_challenges;
  	void *arg;
  	uint32_t rel_seq;
  	bool owner;
-@@ -53,6 +55,8 @@ struct sipsess_sock {
+@@ -53,6 +56,8 @@ struct sipsess_sock {
  	struct hash *ht_ack;
  	struct sip *sip;
  	sipsess_conn_h *connh;
@@ -1624,6 +2445,14 @@ index 591bf03..75cb91f 100644
  	void *arg;
  };
  
+@@ -84,6 +89,7 @@ int  sipsess_ack(struct sipsess_sock *sock, struct sip_dialog *dlg,
+ 		 uint32_t cseq, struct sip_auth *auth,
+ 		 const char *ctype, struct mbuf *desc);
+ int  sipsess_ack_again(struct sipsess_sock *sock, const struct sip_msg *msg);
++void sipsess_retire_reinvite(struct sipsess *sess);
+ int  sipsess_prack(struct sipsess *sess, uint32_t cseq, uint32_t rseq,
+ 		   const struct pl *met, struct mbuf *desc);
+ int  sipsess_reply_2xx(struct sipsess *sess, const struct sip_msg *msg,
 diff --git a/src/stun/dnsdisc.c b/src/stun/dnsdisc.c
 index 66fa58c..ec4a623 100644
 --- a/src/stun/dnsdisc.c
@@ -1832,3 +2661,86 @@ index 19faaa0..ee3785f 100644
  }
  
  
+diff --git a/src/tls/openssl/tls.c b/src/tls/openssl/tls.c
+index d8751a9..a0de286 100644
+--- a/src/tls/openssl/tls.c
++++ b/src/tls/openssl/tls.c
+@@ -1283,6 +1283,29 @@ int tls_set_verify_server(struct tls_conn *tc, const char *host)
+ }
+ 
+ 
++/* Apply the normal server name, SNI and IP SAN settings first. Override
++ * only this connection's certificate decision. A shared client session
++ * cache is keyed by address, so it cannot safely carry such decisions. */
++int tls_set_verify_server_handler(struct tls_conn *tc, const char *host,
++				 int (*verifyh)(int ok, void *arg), void *arg)
++{
++	int err;
++	if (!tc || !verifyh || !tc->tls->verify_server ||
++	    tls_get_session_reuse(tc) || tls_verify_idx < 0)
++		return EINVAL;
++
++	err = tls_set_verify_server(tc, host);
++	if (err)
++		return err;
++	tc->cd.verifyh = verifyh;
++	tc->cd.arg = arg;
++	if (!SSL_set_ex_data(tc->ssl, tls_verify_idx, &tc->cd))
++		return EPROTO;
++	SSL_set_verify(tc->ssl, SSL_VERIFY_PEER, tls_verify_handler_ud);
++	return 0;
++}
++
++
+ /**
+  * Enable verification of client certificate
+  *
+diff --git a/src/udp/udp.c b/src/udp/udp.c
+index 3362290..e7f5f08 100644
+--- a/src/udp/udp.c
++++ b/src/udp/udp.c
+@@ -796,6 +796,44 @@ void udp_thread_detach(struct udp_sock *us)
+ }
+ 
+ 
++/* Switch both descriptors on their owning event loop. The caller excludes
++ * concurrent senders. Keep helper chains (including SRTP replay windows),
++ * application callbacks and the udp_sock references held by other layers.
++ * A failed poll registration leaves both original sockets intact. */
++int udp_replace_pair(struct udp_sock *a, struct udp_sock *b,
++		     struct udp_sock *new_a, struct udp_sock *new_b)
++{
++	struct udp_sock *live[] = {a, b};
++	struct udp_sock *fresh[] = {new_a, new_b};
++	struct re_fhs *handlers[2] = {NULL, NULL};
++	int err;
++	if (!a || !b || !new_a || !new_b || a == b || new_a == new_b ||
++	    a == new_a || a == new_b || b == new_a || b == new_b ||
++	    a->conn || b->conn || new_a->conn || new_b->conn)
++		return EINVAL;
++
++	for (size_t i = 0; i < 2; ++i) {
++		udp_thread_detach(fresh[i]);
++		err = fd_listen(&handlers[i], fresh[i]->fd, FD_READ,
++				udp_read_handler, live[i]);
++		if (err) {
++			while (i)
++				(void)fd_close(handlers[--i]);
++			return err;
++		}
++	}
++
++	for (size_t i = 0; i < 2; ++i) {
++		re_sock_t old = live[i]->fd;
++		udp_thread_detach(live[i]);
++		live[i]->fd = fresh[i]->fd;
++		live[i]->fhs = handlers[i];
++		fresh[i]->fd = old;
++	}
++	return 0;
++}
++
++
+ static void helper_destructor(void *data)
+ {
+ 	struct udp_helper *uh = data;

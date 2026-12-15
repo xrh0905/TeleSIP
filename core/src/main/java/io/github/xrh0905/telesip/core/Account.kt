@@ -21,7 +21,8 @@ data class Account(
     val mwi: Boolean = false,
     val playRemoteTones: Boolean = false,
     val mwiTarget: String = "",
-    val mwiPassive: Boolean = false
+    val mwiPassive: Boolean = false,
+    val ignoreTlsErrors: Boolean = false
 ) {
     override fun toString() = "Account(redacted)"
 
@@ -64,7 +65,8 @@ data class Account(
                 if (stunPassword.isEmpty()) return "stunPassword"
             }
         }
-        if (mwi && mwiPassive && transport != "tls") return "mwiPassive"
+        if (ignoreTlsErrors && transport != "tls") return "ignoreTlsErrors"
+        if (mwi && mwiPassive && (transport != "tls" || ignoreTlsErrors)) return "mwiPassive"
         if (mwiTarget.isNotEmpty() && !mwiTarget.matches(Regex("""[a-zA-Z0-9!~*'()+._-]{1,255}"""))) return "mwiTarget"
         if (voicemail.isNotEmpty() && runCatching { parseDial(voicemail).postDial.isEmpty() }.getOrDefault(false).not()) return "voicemail"
         return null
@@ -77,7 +79,8 @@ data class Account(
         "stunServer" to stunServer, "stunUser" to stunUser, "stunPassword" to stunPassword,
         "encryption" to encryption, "codecs" to codecs, "dtmf" to dtmf,
         "voicemail" to voicemail, "mwi" to mwi.toString(), "playRemoteTones" to playRemoteTones.toString(),
-        "mwiTarget" to mwiTarget, "mwiPassive" to mwiPassive.toString()
+        "mwiTarget" to mwiTarget, "mwiPassive" to mwiPassive.toString(),
+        "ignoreTlsErrors" to ignoreTlsErrors.toString()
     )
 
     companion object {
@@ -90,7 +93,8 @@ data class Account(
                     getValue("nat"), getValue("stunServer"), getValue("stunUser"), getValue("stunPassword"),
                     getValue("encryption"), getValue("codecs"), getValue("dtmf"), getValue("voicemail"),
                     getValue("mwi").toBooleanStrict(), getValue("playRemoteTones").toBooleanStrict(),
-                    getValue("mwiTarget"), getValue("mwiPassive").toBooleanStrict()
+                    getValue("mwiTarget"), getValue("mwiPassive").toBooleanStrict(),
+                    getValue("ignoreTlsErrors").toBooleanStrict()
                 )
             }
         }

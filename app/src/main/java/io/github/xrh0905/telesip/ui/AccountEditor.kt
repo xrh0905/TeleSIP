@@ -63,6 +63,7 @@ private fun Account.normalized() = copy(
     username = username.trim(),
     authId = authId.trim(),
     port = port.trim(),
+    ignoreTlsErrors = transport == "tls" && ignoreTlsErrors,
     proxy = proxy.trim(),
     route = route.trim(),
     stunServer = if (nat == "none") "" else stunServer.trim(),
@@ -89,6 +90,9 @@ internal fun AccountEditor(
     val list = rememberLazyListState(initialFirstVisibleItemIndex = initial.ordinal)
     var expanded by rememberSaveable { mutableStateOf(initial) }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmException by remember(account.server, account.port, account.proxy, account.route, account.transport) {
+        mutableStateOf(false)
+    }
 
     fun save() {
         focus.clearFocus()
@@ -108,9 +112,28 @@ internal fun AccountEditor(
         expanded = if (expanded == panel) Panel.SIP else panel
     }
 
-    val change: (Account) -> Unit = {
+    val change: (Account) -> Unit = { updated ->
         error = null
-        onChange(it)
+        // An exception must never follow a server or routing change, even if the edit is undone.
+        val sameEndpoint = updated.transport == "tls" && updated.transport == account.transport &&
+            updated.server == account.server && updated.port == account.port &&
+            updated.proxy == account.proxy && updated.route == account.route
+        onChange(if (updated.ignoreTlsErrors && !sameEndpoint) updated.copy(ignoreTlsErrors = false) else updated)
+    }
+    if (confirmException) {
+        Question(
+            title = stringResource(R.string.ignore_tls_title),
+            confirm = stringResource(R.string.ignore_tls_confirm),
+            destructive = true,
+            yes = {
+                confirmException = false
+                change(account.copy(ignoreTlsErrors = true, mwiPassive = false))
+            },
+            no = { confirmException = false },
+        ) {
+            Text(stringResource(R.string.ignore_tls_risk))
+            if (account.mwi && account.mwiPassive) Text(stringResource(R.string.ignore_tls_subscription))
+        }
     }
     Column(Modifier.widthIn(max = 640.dp).fillMaxSize().padding(horizontal = 10.dp)) {
         PageHeader(stringResource(if (creating) R.string.add_account else R.string.account), onBack) {
@@ -140,7 +163,20 @@ internal fun AccountEditor(
                         R.string.transport, account.transport,
                         mapOf("auto" to stringResource(R.string.auto), "udp" to "UDP", "tcp" to "TCP", "tls" to "TLS"),
                     ) { change(account.copy(transport = it)) }
-                    Detail(stringResource(if (account.transport == "tls") R.string.verify_tls else R.string.transport_hint))
+                    if (account.transport == "tls") {
+                        SwitchRow(
+                            title = stringResource(R.string.ignore_tls_errors),
+                            detail = stringResource(
+                                if (account.ignoreTlsErrors) R.string.tls_verification_off else R.string.verify_tls,
+                            ),
+                            checked = account.ignoreTlsErrors,
+                        ) { ignore ->
+                            focus.clearFocus()
+                            if (ignore) confirmException = true else change(account.copy(ignoreTlsErrors = false))
+                        }
+                    } else {
+                        Detail(stringResource(R.string.transport_hint))
+                    }
                 }
             }
             item {
@@ -221,15 +257,17 @@ internal fun AccountEditor(
                         account.mwi,
                     ) { change(account.copy(mwi = it)) }
                     if (account.mwi) {
-                        val tls = account.transport == "tls"
+                        val verifiedTls = account.transport == "tls" && !account.ignoreTlsErrors
                         SwitchRow(
                             stringResource(R.string.mwi_passive),
-                            stringResource(R.string.mwi_passive_hint),
+                            stringResource(
+                                if (account.ignoreTlsErrors) R.string.mwi_unverified else R.string.mwi_passive_hint,
+                            ),
                             checked = account.mwiPassive,
                             // A later transport change must still let the user turn this off.
-                            enabled = tls || account.mwiPassive,
+                            enabled = verifiedTls || account.mwiPassive,
                         ) { change(account.copy(mwiPassive = it)) }
-                        if (account.mwiPassive && !tls) {
+                        if (account.mwiPassive && !verifiedTls) {
                             Text(
                                 stringResource(R.string.mwi_passive_transport),
                                 style = MaterialTheme.typography.bodyMedium,

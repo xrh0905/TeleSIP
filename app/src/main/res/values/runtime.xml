@@ -5,6 +5,8 @@
     <string name="media_held">On hold</string>
     <string name="media_remote_hold">Held by other party</string>
     <string name="media_active">In call</string>
+    <string name="media_reconnecting">Reconnecting call audio…</string>
+    <string name="media_lost">The call ended because audio could not reconnect.</string>
     <string name="media_answer">Answering</string>
     <string name="media_early">Early media</string>
     <string name="media_dial">Calling</string>

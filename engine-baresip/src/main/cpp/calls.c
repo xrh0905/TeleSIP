@@ -44,7 +44,8 @@ static void make_id(char id[TS_ID_SIZE])
 static bool may_transmit(const struct ts_call *s)
 {
     return s->call && s->established && s->engine->focus && !s->local_hold &&
-           !s->remote_hold && !s->hold_pending && !s->engine->stopping;
+           !s->remote_hold && !s->hold_pending && !s->recovering &&
+           !s->engine->stopping;
 }
 
 static int press(struct ts_call *s, char digit)
@@ -185,6 +186,8 @@ static void hold_response(int err, const struct sip_msg *msg, void *arg)
     struct ts_call *s = arg;
     if (!s->call || !s->hold_pending) return;
     tmr_cancel(&s->hold_timeout);
+    bool migrated = s->recovering_resume;
+    s->recovering_resume = false;
     if (err && msg && msg->scode / 100 == 2) {
         // The peer accepted our offer but its answer or the ACK failed.
         // Keep both devices gated until close. Local rollback is unsafe.
@@ -195,6 +198,7 @@ static void hold_response(int err, const struct sip_msg *msg, void *arg)
     s->hold_pending = false;
     if (!err && msg && msg->scode / 100 == 2) {
         s->local_hold = s->requested_hold;
+        if (migrated) s->network_changed = false;
         emit(s, s->local_hold ? "held" : "resumed", msg->scode, NULL);
     }
     else {
@@ -206,21 +210,96 @@ static void hold_response(int err, const struct sip_msg *msg, void *arg)
 
 static int request_hold(struct ts_call *s, bool hold)
 {
-    if (!s->established || s->hold_pending) return EBUSY;
+    if (!s->established || s->hold_pending || s->recovering) return EBUSY;
     if (hold == s->local_hold) {
         emit(s, hold ? "held" : "resumed", 0, NULL);
         return 0;
     }
     s->requested_hold = hold;
     s->hold_pending = true;
+    s->recovering_resume = !hold && s->network_changed;
     update_audio(s);
-    int err = call_request_hold(s->call, hold, hold_response, s);
+    int err = !s->engine->online ? ENETDOWN : s->recovering_resume ?
+        call_recover_audio(s->call, true, hold_response, s) :
+        call_request_hold(s->call, hold, hold_response, s);
     if (err) {
+        s->recovering_resume = false;
         s->hold_pending = false;
         update_audio(s);
     }
     else if (s->hold_pending) tmr_start(&s->hold_timeout, 35000, hold_timeout, s);
     return err;
+}
+
+static void recovery_response(int err, const struct sip_msg *msg, void *arg)
+{
+    struct ts_call *s = arg;
+    if (!s->call || !s->recovering) return;
+    tmr_cancel(&s->recovery_timeout);
+    s->recovering = false;
+    bool accepted = msg && msg->scode / 100 == 2;
+    emit(s, "recovery", err ? -err : msg ? msg->scode : -EPROTO, NULL);
+    if (err && accepted) {
+        // A malformed accepted answer or a lost ACK leaves no safe SDP.
+        ua_hangup(s->engine->ua, s->call, 0, NULL);
+        return;
+    }
+    if (accepted) s->network_changed = false;
+    update_audio(s);
+}
+
+static void recovery_timeout(void *arg)
+{
+    struct ts_call *s = arg;
+    if (!s->call || !s->recovering) return;
+    call_cancel_recovery(s->call);
+    recovery_response(ETIMEDOUT, NULL, s);
+}
+
+static void recover(struct ts_call *s)
+{
+    int err = !s->engine->online ? ENETDOWN :
+              s->recovering || s->hold_pending ? EBUSY :
+              !may_transmit(s) ? EAGAIN : 0;
+    if (err) {
+        emit(s, "recovery", -err, NULL);
+        return;
+    }
+    s->recovering = true;
+    update_audio(s);
+    emit(s, "recovery", 0, NULL);
+    err = call_recover_audio(s->call, false, recovery_response, s);
+    if (err) recovery_response(err, NULL, s);
+    else if (s->recovering)
+        tmr_start(&s->recovery_timeout, 15000, recovery_timeout, s);
+}
+
+void ts_calls_network_changed(struct ts_engine *e)
+{
+    for (unsigned i = 0; i < TS_MAX_CALLS; ++i) {
+        struct ts_call *s = &e->calls[i];
+        if (!s->call) continue;
+        s->network_changed = true;
+        if (s->recovering || s->recovering_resume) {
+            call_cancel_recovery(s->call);
+            if (s->recovering) recovery_response(ENETRESET, NULL, s);
+            else hold_response(ENETRESET, NULL, s);
+        }
+    }
+}
+
+static void report_flow(struct ts_call *s)
+{
+    const struct stream *stream = audio_strm(call_audio(s->call));
+    if (!stream) {
+        emit(s, "flow", -EAGAIN, NULL);
+        return;
+    }
+    uint32_t tx, rx, reports;
+    stream_flow(stream, &tx, &rx, &reports);
+    char value[48];
+    snprintf(value, sizeof(value), "%u,%u,%u", tx, rx, reports);
+    emit(s, "flow", 0, value);
 }
 
 static void report_stats(struct ts_call *s)
@@ -293,6 +372,16 @@ int ts_call_command(struct ts_engine *e, const struct ts_command *cmd)
     }
     if (!strcmp(cmd->name, "dial")) return dial(e, cmd);
     struct ts_call *s = find_id(e, cmd->id);
+    if (!strcmp(cmd->name, "recover")) {
+        if (s) recover(s);
+        else ts_emit(e->bridge, "recovery", cmd->id, -ENOENT, NULL);
+        return 0;
+    }
+    if (!strcmp(cmd->name, "flow")) {
+        if (s) report_flow(s);
+        else ts_emit(e->bridge, "flow", cmd->id, -ENOENT, NULL);
+        return 0;
+    }
     if (!s) return ENOENT;
 
     if (!strcmp(cmd->name, "answer")) return ua_answer(e->ua, s->call, VIDMODE_OFF);
@@ -333,6 +422,7 @@ static void incoming_invite(struct ts_engine *e, const struct sip_msg *msg)
 
 static void clear_call(struct ts_call *s)
 {
+    tmr_cancel(&s->recovery_timeout);
     tmr_cancel(&s->digit_timer);
     tmr_cancel(&s->media_check);
     tmr_cancel(&s->hold_timeout);
@@ -389,6 +479,7 @@ void ts_call_event(struct ts_engine *e, enum bevent_ev ev, struct bevent *event)
         emit(s, "error", -EIO, "media");
         break;
     case BEVENT_CALL_CLOSED:
+        if (s->recovering) emit(s, "recovery", -ECANCELED, NULL);
         emit(s, "closed", call_scode(call), NULL);
         clear_call(s);
         break;

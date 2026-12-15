@@ -2,13 +2,16 @@
 
 TeleSIP 是一款使用 Android 系统电话界面的原生 SIP 拨号盘。每台设备保存一个账户，可在同一账户上独立控制两路语音通话。系统电话应用负责来电、通话控制、音频路由和通话记录。无需更换默认电话应用。
 
-**0.1.0 预览版** 面向 Android 17，最低安装版本为 Android 14，包名 `io.github.xrh0905.telesip`。支持 TLS、强制 SRTP、后台接听、联系人、P/W 后拨和语音信箱。通话通知展示编解码器和可用的 RTCP 指标。最近通话及 SIM 通话状态由用户选择是否授权。
+**0.1.0** 面向 Android 17，最低安装版本为 Android 14，包名 `io.github.xrh0905.telesip`。支持 TLS、强制 SRTP、后台接听、联系人、P/W 后拨和语音信箱。通话通知展示编解码器和可用的 RTCP 指标。最近通话及 SIM 通话状态由用户选择是否授权。
 
 - [安装、配置与操作](docs/使用指南.md)
+- [下载正式签名版](https://github.com/xrh0905/TeleSIP/releases/latest) · [自动构建与签名](docs/自动构建.md)
 - [开发与自动化测试](tests/README.md)
 - [架构及状态边界](docs/实现说明.md)
 - [原生依赖与离线编译](native/README.md) · [原生组件许可](native/assets/licenses/NOTICE.txt)
 - [Android 与测试依赖许可](docs/依赖许可.md)
+
+通话时切换 Wi-Fi 和移动数据，应用会在原通话中重新协商媒体，恢复期间暂停自动按键。切换速度和成功率受运营商、NAT、加密方式和 PBX 的影响。请为 SIP 服务器配置有效证书。忽略证书错误会失去可靠的服务器身份验证。
 
 ## 构建应用
 

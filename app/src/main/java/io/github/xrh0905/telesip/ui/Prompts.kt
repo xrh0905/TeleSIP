@@ -175,7 +175,7 @@ internal fun Prompts(
 }
 
 @Composable
-private fun Question(
+internal fun Question(
     title: String,
     confirm: String,
     dismiss: String = stringResource(R.string.cancel),

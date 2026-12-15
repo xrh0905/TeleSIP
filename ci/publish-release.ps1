@@ -31,16 +31,16 @@ if ($ref) {
     throw 'The pushed tag no longer exists.'
 }
 
-if (Test-Path -LiteralPath 'release/TeleSIP-test.apk') {
-    $asset = 'release/TeleSIP-test.apk'
-    $title = "TeleSIP $tag · 测试版（临时签名）"
-    $notes = '仅供试用。此 APK 使用本次构建的临时开发密钥签名。不同构建可能无法覆盖安装，卸载会清除本地配置。'
-    $options += '--prerelease', '--latest=false'
-} else {
-    $asset = 'release/TeleSIP.apk'
-    $title = "TeleSIP $tag"
-    $notes = '使用维护者配置的 Android 发布密钥签名。'
-    if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
-}
-$notes += " 支持 Android 14 及以上的 arm64-v8a 和 x86_64。提交 $sha。请用 SHA256SUMS 核对文件。"
+$asset = 'release/TeleSIP.apk'
+$title = "TeleSIP $tag"
+if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
+$notes = @"
+适用于 Android 14 及以上的 arm64-v8a 和 x86_64 设备，主要面向 Android 17。下载 TeleSIP.apk 后使用 SHA256SUMS 核对文件。
+
+支持单条 SIP 线路、两路通话、系统通话界面、语音信箱、后台接听、最近通话和 RTCP 质量通知。切网时在原通话内尝试恢复音频。TLS 默认验证证书，忽略证书错误会失去可靠的服务器身份验证。
+
+使用正式发布密钥签名。若已安装开发签名的试用包，请先备妥账户配置。不同签名无法直接覆盖安装，卸载会清除应用数据。
+
+[使用指南](https://github.com/$repo/blob/$sha/docs/使用指南.md) · [签名证书指纹](https://github.com/$repo/blob/$sha/ci/release-certificate.sha256) · [源码](https://github.com/$repo/tree/$sha)
+"@
 gh.exe release create $tag $asset 'release/SHA256SUMS' @options --title $title --notes $notes

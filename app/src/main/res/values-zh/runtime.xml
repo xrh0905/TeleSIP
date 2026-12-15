@@ -5,6 +5,8 @@
     <string name="media_held">已保持</string>
     <string name="media_remote_hold">对方保持</string>
     <string name="media_active">通话中</string>
+    <string name="media_reconnecting">正在恢复通话音频…</string>
+    <string name="media_lost">通话音频长时间无法恢复，已结束通话。</string>
     <string name="media_answer">正在接听</string>
     <string name="media_early">早期媒体</string>
     <string name="media_dial">正在呼叫</string>

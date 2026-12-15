@@ -45,6 +45,10 @@ jobs:
           key: native-archives-${{ runner.os }}-${{ hashFiles('native/sources.json') }}
       - name: Run JVM tests, lint, native builds and APK checks
         run: ./package.ps1 -Sdk $env:ANDROID_HOME -TestApk
+      - name: Check in-band tones and SRTP test vectors
+        run: |
+          ./tests/pcm/run.ps1 -Sdk $env:ANDROID_HOME
+          ./tests/secure.ps1 -SelfTest
       - name: Archive checked APKs and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

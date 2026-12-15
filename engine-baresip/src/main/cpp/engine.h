@@ -25,6 +25,10 @@ struct ts_call {
     bool remote_hold;
     bool hold_pending;
     bool requested_hold;
+    bool network_changed;
+    bool recovering;
+    bool recovering_resume;
+    struct tmr recovery_timeout;
     struct tmr hold_timeout;
     struct tmr media_check;
     struct tmr digit_timer;
@@ -56,6 +60,7 @@ struct ts_engine {
 int ts_call_command(struct ts_engine *e, const struct ts_command *cmd);
 void ts_call_event(struct ts_engine *e, enum bevent_ev ev, struct bevent *event);
 void ts_calls_close(struct ts_engine *e);
+void ts_calls_network_changed(struct ts_engine *e);
 void ts_filter_open(void);
 void ts_filter_close(void);
 int ts_inband(struct audio *audio, char key);

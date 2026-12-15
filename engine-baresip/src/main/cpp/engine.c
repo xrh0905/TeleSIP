@@ -173,8 +173,11 @@ static int create_account(struct ts_engine *e, char **options)
     if (!err) err = set_route(a, option(options, "proxy"), 0);
     if (!err) err = set_route(a, option(options, "route"), 1);
     const char *proxy = option(options, "proxy");
+    // Keep global CA checks enabled for every other SIP hop and for TURN.
+    bool allow_tls_errors = !strcmp(transport, "tls") &&
+                            !strcmp(option(options, "ignoreTlsErrors"), "true");
     if (!err) err = sip_set_outbound_hop(uag_sip(), *proxy ? proxy : account_aor(a),
-                                         *proxy != 0, route_handler, e);
+                                         *proxy != 0, allow_tls_errors, route_handler, e);
     if (!err) err = account_set_mwi(a, e->use_mwi);
     if (!err) err = account_set_call_transfer(a, false);
     if (!err) err = account_set_dtmfmode(a, DTMFMODE_RTP_EVENT);
@@ -340,9 +343,12 @@ static int process_command(struct ts_engine *e, const struct ts_command *cmd)
     }
     else if (!strcmp(cmd->name, "network")) {
         e->registered = false;
+        ts_calls_network_changed(e);
         ua_stop_register(e->ua);
         int err = set_network(e, cmd->value);
-        if (!err) err = uag_reset_transp(false, e->online);
+        // The stock re-INVITE only changes the session address. Recover
+        // each eligible dialog explicitly after installing new transports.
+        if (!err) err = uag_reset_transp(false, false);
         if (err) {
             registration_failure(e, -err, 0);
             return err;

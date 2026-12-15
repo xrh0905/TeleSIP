@@ -9,6 +9,7 @@ import android.telecom.CallEndpoint
 import android.telecom.Connection
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
+import android.telecom.StatusHints
 import androidx.core.net.toUri
 import io.github.xrh0905.telesip.core.*
 import io.github.xrh0905.telesip.engine.SipEvent
@@ -131,7 +132,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
     override fun focus(granted: Boolean, released: (() -> Unit)?) {
         owner.diagnostics?.invoke("focus", "", if (granted) 1 else 0, "")
         focus = granted
-        live.values.forEach { it.session.focus(granted); if (!granted) it.silence() }
+        live.values.forEach { it.focusChanged(granted) }
         val ticket = if (released == null) "" else UUID.randomUUID().toString()
         if ((live.isEmpty() && state.registration != RegistrationState.REGISTERED) ||
             !owner.send(SipCommand.Focus(granted, ticket))) {
@@ -144,6 +145,15 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
     }
 
     internal fun confirm(id: String, proceed: Boolean) { live[id]?.confirm(proceed) }
+    internal fun networkChanged(available: Boolean) {
+        live.values.forEach { it.networkChanged(available) }
+    }
+
+    private fun updateRecovery() {
+        owner.current = state.copy(reconnecting = live.values.any {
+            it.session.recovering && it.session.monitorMedia
+        })
+    }
     internal fun mediaDenied() {
         owner.show(R.string.runtime_microphone)
         live.values.filter { it.media }.forEach { it.end(DisconnectCause.ERROR) }
@@ -173,14 +183,56 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         private var sipStarted = incoming
         private var muted = false
         private var quality: VoiceQuality? = null
+        private var mediaTimeout = false
+        private val recovery = MediaRecovery(
+            this@CallManager,
+            sample = { owner.send(SipCommand.Flow(id)) },
+            negotiate = { owner.send(SipCommand.Recover(id)) },
+            changed = { active ->
+                session.recovery(active)
+                if (active) {
+                    quality = null
+                    silence()
+                }
+                owner.diagnostics?.invoke(if (active) "reconnecting" else "reconnected", id, 0, "")
+                refreshStatus()
+            },
+            failed = {
+                mediaTimeout = true
+                owner.show(R.string.media_lost)
+                end(DisconnectCause.ERROR)
+            }
+        )
         var media = false
             private set
 
         init { limit(15_000) }
 
+        fun networkChanged(available: Boolean) {
+            if (session.phase == CallPhase.ACTIVE) recovery.network(available)
+        }
+
+        fun focusChanged(granted: Boolean) {
+            session.focus(granted)
+            if (!granted) silence()
+            watchMedia()
+        }
+
+        private fun watchMedia(resumed: Boolean = false) {
+            recovery.watch(session.monitorMedia, resumed)
+            if (session.recovering) refreshStatus()
+        }
+
+        private fun refreshStatus() {
+            connection?.statusHints = if (session.recovering && session.monitorMedia)
+                StatusHints(app.getString(R.string.media_reconnecting), null, null) else null
+            updateRecovery()
+        }
+
         fun detail(request: Boolean): CallDetail {
-            if (request && session.phase == CallPhase.ACTIVE) owner.send(SipCommand.Quality(id))
-            return CallDetail(session.phase, session.localHold, session.remoteHold, quality)
+            if (request && session.monitorMedia && !session.recovering) owner.send(SipCommand.Quality(id))
+            return CallDetail(session.phase, session.localHold, session.remoteHold,
+                quality.takeUnless { session.recovering }, session.recovering)
         }
 
         private fun limit(ms: Long) {
@@ -233,6 +285,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         override fun end(cause: Int) {
             val reject = session.incoming && session.phase in setOf(CallPhase.REQUESTED, CallPhase.RINGING)
             if (!session.terminate()) return
+            recovery.close()
+            updateRecovery()
             nextDisconnect = cause
             silence()
             holdTimeout?.invoke()
@@ -243,12 +297,18 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         fun finish(cause: Int, code: Int = 0) {
             if (!session.close()) return
+            recovery.close()
             live.remove(id)
+            updateRecovery()
             timeout?.invoke()
             holdTimeout?.invoke()
             tone?.release()
             tone = null
-            connection?.finish(cause, if (code >= 300) app.getString(R.string.runtime_sip, code) else null)
+            connection?.finish(cause, when {
+                mediaTimeout -> app.getString(R.string.media_lost)
+                code >= 300 -> app.getString(R.string.runtime_sip, code)
+                else -> null
+            })
             connection = null
             update()
         }
@@ -258,6 +318,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         }
 
         private fun sendHold(held: Boolean) {
+            watchMedia()
             if (held) silence()
             if (!owner.send(SipCommand.Hold(id, held))) holdFailed()
             else holdTimeout = schedule(32_000) {
@@ -270,6 +331,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         private fun holdFailed() {
             holdTimeout?.invoke()
             session.holdResult(null)
+            watchMedia()
             owner.show(R.string.runtime_hold)
         }
 
@@ -327,19 +389,24 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                     connection?.setRingbackRequested(false)
                     mute(muted)
                     connection?.connected()
+                    watchMedia()
+                    if (!state.network) recovery.network(false)
                 }
                 Signal.MEDIA_READY -> session.mediaReady()
+                Signal.FLOW -> recovery.flow(event.value)
+                Signal.RECOVERY -> recovery.result(event.code)
                 Signal.HELD, Signal.RESUMED -> {
                     val held = event.signal == Signal.HELD
                     if (session.requestedHold == held) {
                         holdTimeout?.invoke()
                         val next = session.holdResult(held)
                         if (held) connection?.setOnHold() else connection?.connected()
+                        watchMedia(resumed = !held)
                         next?.let(::sendHold)
                     }
                 }
-                Signal.REMOTE_HELD -> { session.remoteHold(true); silence() }
-                Signal.REMOTE_RESUMED -> session.remoteHold(false)
+                Signal.REMOTE_HELD -> { session.remoteHold(true); watchMedia(); silence() }
+                Signal.REMOTE_RESUMED -> { session.remoteHold(false); watchMedia() }
                 Signal.DTMF -> remoteTone(event.value.firstOrNull())
                 Signal.QUALITY -> quality = VoiceQuality.parse(event.value)
                 Signal.CLOSED -> finish(nextDisconnect ?: when {
@@ -350,7 +417,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                     else -> DisconnectCause.REMOTE
                 }, event.code)
                 Signal.ERROR -> when (event.value) {
-                    "quality", "stats" -> Unit
+                    "flow", "quality", "stats" -> Unit
+                    "recover" -> recovery.result(event.code)
                     "hold" -> holdFailed()
                     "digit" -> { session.tones.cancelAuto(); owner.show(R.string.runtime_tones) }
                     else -> end(DisconnectCause.ERROR)

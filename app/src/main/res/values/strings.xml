@@ -138,6 +138,12 @@
     <string name="auto">Automatic</string>
     <string name="none">None</string>
     <string name="verify_tls">TLS certificates are verified automatically.</string>
+    <string name="ignore_tls_errors">Ignore certificate errors</string>
+    <string name="tls_verification_off">TLS certificate verification is off</string>
+    <string name="ignore_tls_title">Turn off certificate verification?</string>
+    <string name="ignore_tls_risk">TeleSIP will no longer verify the identity of the SIP server. An impostor could intercept sign-in data and call details. Changing the server, port, proxy, route or transport turns verification back on.</string>
+    <string name="ignore_tls_subscription">Voicemail will switch from server notifications to an active subscription. TeleSIP will send SUBSCRIBE requests.</string>
+    <string name="ignore_tls_confirm">Turn off verification</string>
     <string name="transport_hint">Choose TLS if your provider supports encrypted signaling.</string>
     <string name="routing">Authentication and routing</string>
     <string name="auth_id">Authentication ID</string>
@@ -175,7 +181,8 @@
     <string name="mwi_hint">Show new voicemail on the keypad if your provider supports MWI.</string>
     <string name="mwi_passive">Server notifications only</string>
     <string name="mwi_passive_hint">Requires TLS. TeleSIP skips SUBSCRIBE and accepts NOTIFY only over the verified TLS connection used to register.</string>
-    <string name="mwi_passive_transport">Choose TLS under Transport or turn off server notifications.</string>
+    <string name="mwi_passive_transport">Use TLS with certificate verification or turn off server notifications.</string>
+    <string name="mwi_unverified">Server notifications require certificate verification. TeleSIP can still subscribe to voicemail updates.</string>
     <string name="mwi_target">Subscription username</string>
     <string name="mwi_target_hint">For a separate mailbox, enter its username or extension without a domain. Leave blank to use your account.</string>
     <string name="mwi_unknown">Status unknown</string>

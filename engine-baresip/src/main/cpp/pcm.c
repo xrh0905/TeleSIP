@@ -16,7 +16,9 @@ struct pcm_filter {
     const struct audio *audio;
     struct le link;
     bool tx;
+#ifdef TS_TEST_PCM
     atomic_uint non_silent;
+#endif
     atomic_uint tone;
     unsigned playing;
     double low, high;
@@ -49,7 +51,9 @@ static struct pcm_filter *allocate(const struct audio *audio, bool tx)
         f->audio = audio;
         f->tx = tx;
         atomic_init(&f->tone, 0);
+#ifdef TS_TEST_PCM
         atomic_init(&f->non_silent, 0);
+#endif
         list_append(&filters, &f->link, f);
     }
     return f;
@@ -68,6 +72,8 @@ static int encoder_setup(struct aufilt_enc_st **out, void **ctx,
     return 0;
 }
 
+#ifdef TS_TEST_PCM
+// Emulator-only assertions for a known test tone. Never used to infer connectivity.
 static int decoder_setup(struct aufilt_dec_st **out, void **ctx,
                          const struct aufilt *filter, struct aufilt_prm *prm,
                          const struct audio *audio)
@@ -98,6 +104,7 @@ static int decode(struct aufilt_dec_st *st, struct auframe *af)
     count_frame((struct pcm_filter *)st, af);
     return 0;
 }
+#endif
 
 static int encode(struct aufilt_enc_st *st, struct auframe *af)
 {
@@ -124,7 +131,9 @@ static int encode(struct aufilt_enc_st *st, struct auframe *af)
             if (f->high >= turn) f->high -= turn;
         }
     }
+#ifdef TS_TEST_PCM
     count_frame(f, af);
+#endif
     return 0;
 }
 
@@ -141,16 +150,24 @@ int ts_inband(struct audio *audio, char key)
 
 unsigned ts_non_silent(struct audio *audio, bool tx)
 {
+#ifdef TS_TEST_PCM
     struct pcm_filter *f = find_filter(audio, tx);
     return f ? atomic_load_explicit(&f->non_silent, memory_order_relaxed) : 0;
+#else
+    (void)audio;
+    (void)tx;
+    return 0;
+#endif
 }
 
 static struct aufilt filter = {
     .name = "telesip",
     .encupdh = encoder_setup,
     .ench = encode,
+#ifdef TS_TEST_PCM
     .decupdh = decoder_setup,
     .dech = decode
+#endif
 };
 
 void ts_filter_open(void)

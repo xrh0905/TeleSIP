@@ -9,7 +9,8 @@ set(TELESIP_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/../../../../build/native/prefix/
 add_library(telesip SHARED jni.c engine.c calls.c pcm.c)
 target_compile_features(telesip PRIVATE c_std_11)
 target_compile_definitions(telesip PRIVATE RELEASE STATIC USE_TLS USE_OPENSSL
-    USE_DTLS HAVE_PTHREAD HAVE_THREADS HAVE_INTTYPES_H HAVE_ATOMIC)
+    USE_DTLS HAVE_PTHREAD HAVE_THREADS HAVE_INTTYPES_H HAVE_ATOMIC
+    $<$<CONFIG:Debug>:TS_TEST_PCM>)
 target_compile_options(telesip PRIVATE -Wall -Wextra -Werror -fvisibility=hidden
     "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
 target_include_directories(telesip SYSTEM PRIVATE

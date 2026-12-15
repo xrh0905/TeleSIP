@@ -13,6 +13,7 @@ local.properties
 .cxx/
 **/build/
 /dist/
+/release/
 /tests/*.local.*
 *.dpapi
 .kotlin/

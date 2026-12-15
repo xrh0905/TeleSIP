@@ -31,7 +31,11 @@ class TrustRoots(private val context: Context) {
     }
 }
 
-fun watchNetwork(context: Context, handler: Handler, update: (String) -> Unit) {
+// Android can replace a Network without changing its IP, DNS or interface name.
+// Keep its opaque handle in memory only, separate from the native link descriptor.
+data class NetworkLink(val handle: Long = 0, val description: String = "")
+
+fun watchNetwork(context: Context, handler: Handler, update: (NetworkLink) -> Unit) {
     val manager = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
     fun describe(link: LinkProperties?): String {
         val name = link?.interfaceName ?: return ""
@@ -43,15 +47,20 @@ fun watchNetwork(context: Context, handler: Handler, update: (String) -> Unit) {
         return name + "|" + addresses.joinToString(",") { host(it) } + "|" +
             link.dnsServers.joinToString(",") { host(it) }
     }
+    fun snapshot(network: Network?, properties: LinkProperties?): NetworkLink {
+        val description = describe(properties)
+        return if (network == null || description.isEmpty()) NetworkLink()
+        else NetworkLink(network.networkHandle, description)
+    }
     var current: Network? = manager.activeNetwork
-    update(describe(manager.getLinkProperties(current)))
+    update(snapshot(current, manager.getLinkProperties(current)))
     manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { current = network }
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            if (network == current) update(describe(linkProperties))
+            if (network == current) update(snapshot(network, linkProperties))
         }
         override fun onLost(network: Network) {
-            if (network == current) { current = null; update("") }
+            if (network == current) { current = null; update(NetworkLink()) }
         }
     }, handler)
 }

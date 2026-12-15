@@ -45,6 +45,7 @@ data class PhoneState(
     val mwiError: Int? = null,
     val waiting: Map<String, String> = emptyMap(),
     val calls: Int = 0,
+    val reconnecting: Boolean = false,
     val sim: SimActivity = SimActivity.UNKNOWN,
     val network: Boolean = false
 )
@@ -297,7 +298,10 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
 
     private fun onEvent(event: SipEvent) {
         if (event.signal == Signal.INCOMING) registration.checkExpiry()
-        diagnostics?.invoke(event.signal.wire, event.id, event.code, if (event.signal == Signal.STATS) event.value else "")
+        diagnostics?.invoke(event.signal.wire, event.id, event.code, when (event.signal) {
+            Signal.STATS, Signal.FLOW -> event.value
+            else -> ""
+        })
         if (event.signal == Signal.BYE_RESULT && event.code !in 200..299 && event.code != 481) {
             current = current.copy(error = app.getString(R.string.runtime_bye, event.code))
             show(R.string.runtime_bye, event.code)

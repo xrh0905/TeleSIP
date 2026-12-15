@@ -138,6 +138,12 @@
     <string name="auto">自动</string>
     <string name="none">无</string>
     <string name="verify_tls">自动验证 TLS 证书</string>
+    <string name="ignore_tls_errors">忽略证书错误</string>
+    <string name="tls_verification_off">TLS 证书校验已关闭</string>
+    <string name="ignore_tls_title">关闭证书校验？</string>
+    <string name="ignore_tls_risk">TeleSIP 将无法核实 SIP 服务器的身份。冒充服务器的一方可能截获登录信息和通话详情。更改服务器、端口、代理、路由或传输协议后会恢复校验。</string>
+    <string name="ignore_tls_subscription">语音信箱将从仅接收服务器主动通知切换为主动订阅。TeleSIP 会发送 SUBSCRIBE 请求。</string>
+    <string name="ignore_tls_confirm">关闭校验</string>
     <string name="transport_hint">如果服务商支持加密信令，可选择 TLS。</string>
     <string name="routing">认证与路由</string>
     <string name="auth_id">认证 ID</string>
@@ -175,7 +181,8 @@
     <string name="mwi_hint">服务商支持 MWI 时，在拨号盘显示新留言提示。</string>
     <string name="mwi_passive">仅接收服务器主动通知</string>
     <string name="mwi_passive_hint">仅支持 TLS。TeleSIP 不主动发送 SUBSCRIBE，只接受服务器通过已验证的 TLS 注册连接发来的 NOTIFY。</string>
-    <string name="mwi_passive_transport">请将传输协议改为 TLS，或关闭此选项。</string>
+    <string name="mwi_passive_transport">请使用 TLS 并开启证书校验，或关闭此选项。</string>
+    <string name="mwi_unverified">接收服务器主动通知需要开启证书校验。仍可主动订阅语音信箱通知。</string>
     <string name="mwi_target">订阅用户名</string>
     <string name="mwi_target_hint">订阅独立信箱时，请填写不含域名的用户名或分机号。留空订阅当前账户。</string>
     <string name="mwi_unknown">状态未知</string>

@@ -16,8 +16,17 @@ class CallSession(val id: String, val incoming: Boolean, val tones: PostDial) {
     private var hasMedia = false
     private var hasFocus = false
     val terminal get() = phase == CallPhase.ENDING || phase == CallPhase.ENDED
-    val canSend get() = phase == CallPhase.ACTIVE && hasFocus && hasMedia &&
-        !localHold && !remoteHold && requestedHold != true
+    var recovering = false
+        private set
+    val monitorMedia get() = phase == CallPhase.ACTIVE && hasFocus &&
+        !localHold && !remoteHold && requestedHold == null
+    val canSend get() = monitorMedia && hasMedia && !recovering
+
+    fun recovery(active: Boolean) {
+        if (terminal) return
+        recovering = active
+        tones.setReady(canSend)
+    }
 
     private fun move(to: CallPhase): Boolean {
         phase = to
