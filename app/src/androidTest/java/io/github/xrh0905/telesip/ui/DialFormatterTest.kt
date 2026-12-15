@@ -1,11 +1,16 @@
 package io.github.xrh0905.telesip.ui
 
 import android.content.ClipData
+import android.content.res.Configuration
+import android.os.LocaleList
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasSetTextAction
@@ -23,12 +28,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.atomic.AtomicReference
 
 /** Uses only in-memory text fields, formatting metadata and a private test clipboard. */
 @OptIn(ExperimentalComposeUiApi::class)
 @RunWith(AndroidJUnit4::class)
 class DialFormatterTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun localNumbersFollowRegionChangesAndLanguageOnlyFallbacks() {
+        val languages = mutableStateOf("en-US")
+        val selected = AtomicReference<String?>()
+        compose.setContent {
+            val config = Configuration(LocalConfiguration.current).apply {
+                setLocales(LocaleList.forLanguageTags(languages.value))
+            }
+            CompositionLocalProvider(LocalConfiguration provides config) {
+                val formatter = rememberDialFormatter()
+                SideEffect { selected.set(formatter?.region) }
+            }
+        }
+        for ((tags, region) in listOf("en-US" to "US", "zh,en-GB" to "GB", "fr" to "ZZ", "zh-CN" to "CN")) {
+            compose.runOnIdle { languages.value = tags }
+            compose.waitUntil(5000) { selected.get() == region }
+        }
+    }
 
     private fun assertGroups(formatter: DialFormatter, expected: String) {
         val raw = expected.replace(" ", "")

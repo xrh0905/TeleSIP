@@ -84,10 +84,26 @@ try {
         Select-LabItem 'Status notifications are hidden. Use this switch to stop listening for calls.'
         Select-LabItem 'Registered'
         Write-Host 'Verified reception state with notifications denied.'
+        Invoke-LabDevice shell input keyevent KEYCODE_BACK
+        Select-LabItem 'SIP Do Not Disturb'
+        $view = Read-LabScreen
+        if (!$view.SelectSingleNode("//*[@package='$pkg' and @text='Replying busy']")) {
+            Select-LabItem 'SIP Do Not Disturb' -Tap
+        }
+        Select-LabItem 'Replying busy'
         Invoke-LabDevice shell input keyevent KEYCODE_HOME
         $before = Get-LabRegistrations
         Restart-LabDevice
         Wait-LabState { (Get-LabRegistrations) -gt $before -and (Test-LabListener) } 'boot registration before opening UI' 100
+        Invoke-LabDevice shell am start -W -n "$pkg/.ui.MainActivity" | Out-Null
+        Select-LabItem 'Replying busy'
+        Write-Host 'Verified SIP Do Not Disturb persisted with background reception after reboot.'
+        Select-LabItem 'SIP Do Not Disturb' -Tap
+        Wait-LabState {
+            $view = Read-LabScreen
+            $view.SelectSingleNode("//*[@package='$pkg' and @text='SIP Do Not Disturb']") -and
+                !$view.SelectSingleNode("//*[@package='$pkg' and @text='Replying busy']")
+        } 'SIP Do Not Disturb off'
         Open-LabSettings
         Select-LabItem 'Registered'
         Invoke-LabDevice shell pm revoke $pkg android.permission.RECORD_AUDIO

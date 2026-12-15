@@ -19,8 +19,8 @@ import java.util.Locale
 
 @Composable
 internal fun rememberDialFormatter(): DialFormatter? {
-    val region = LocalConfiguration.current.locales[0]?.country?.ifEmpty { null }
-        ?: Locale.getDefault().country.ifEmpty { "ZZ" }
+    val locales = LocalConfiguration.current.locales
+    val region = (0 until locales.size()).firstNotNullOfOrNull { locales[it].country.ifEmpty { null } } ?: "ZZ"
     // The platform may load numbering metadata on construction. The keypad remains usable meanwhile.
     val formatter by produceState<DialFormatter?>(null, region) {
         value = withContext(Dispatchers.Default) { runCatching { DialFormatter(region) }.getOrNull() }
