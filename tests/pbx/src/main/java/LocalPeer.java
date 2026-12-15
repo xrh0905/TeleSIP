@@ -76,13 +76,17 @@ public final class LocalPeer implements SipListener {
     }
 
     private static String sdp(Media media, boolean hold) {
+        return sdp(media, hold, media.codec);
+    }
+
+    private static String sdp(Media media, boolean hold, CodecOffer codec) {
         String formats = "0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n" +
             "a=fmtp:101 0-15\r\n";
         if (media.reports != null)
             formats = "0\r\na=rtpmap:0 PCMU/8000\r\na=rtcp:" + media.reports.socket.getLocalPort() + "\r\n";
         if (media.path != null) formats = "0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\n";
         if (media.events != null) formats = media.events.formats();
-        if (media.codec != null) formats = media.codec.formats();
+        if (codec != null) formats = codec.formats();
         return "v=0\r\no=fixture 1 " + media.version.incrementAndGet() + " IN IP4 " + GUEST +
             "\r\ns=lab\r\nc=IN IP4 " + GUEST + "\r\nt=0 0\r\nm=audio " + media.socket.getLocalPort() +
             " RTP/AVP " + formats + "a=" + (hold ? "inactive" : "sendrecv") + "\r\n";
@@ -443,10 +447,18 @@ public final class LocalPeer implements SipListener {
                         provider.sendResponse(reply(req, 488));
                         return;
                     }
+                    CodecOffer answer = media.codec;
+                    if (reinvite && media.opusProbe != null) {
+                        answer = CodecOffer.check(media.codec.scenario, req);
+                        if (answer == null) {
+                            provider.sendResponse(reply(req, 488));
+                            return;
+                        }
+                    }
                     Response ok = reply(req, 200);
                     ok.addHeader(contact());
                     boolean badAnswer = reinvite && held && media.rejection == 200;
-                    ok.setContent(badAnswer ? "invalid\r\n" : sdp(media, held), headers.createContentTypeHeader("application","sdp"));
+                    ok.setContent(badAnswer ? "invalid\r\n" : sdp(media, held, answer), headers.createContentTypeHeader("application","sdp"));
                     if (badAnswer) media.invalidAnswer = true;
                     LateInvite late = path != null && reinvite &&
                         ((ToHeader)req.getHeader(ToHeader.NAME)).getTag() != null ? path.late : null;
@@ -465,6 +477,7 @@ public final class LocalPeer implements SipListener {
                             } catch (SipException e) { System.err.println("Early media response error"); }
                         }, 2800, TimeUnit.MILLISECONDS);
                     } else {
+                        if (media.opusProbe != null) media.opusProbe.offered(req, answer.payload, held);
                         media.finalResponse = System.nanoTime();
                         provider.sendResponse(ok);
                         if (late != null) {
@@ -490,6 +503,7 @@ public final class LocalPeer implements SipListener {
                 }
                 case Request.ACK -> {
                     Media current = sessions.get(id);
+                    if (current != null && current.opusProbe != null) current.opusProbe.ack(req);
                     if (current != null && current.path != null && current.path.late != null)
                         current.path.late.ack(req);
                     if (current != null && current.repeatAnswer && current.acks.incrementAndGet() == 2)
@@ -831,23 +845,25 @@ public final class LocalPeer implements SipListener {
     private record CodecOffer(String scenario, int payload, String format, Map<Integer, String> answer) {
         private static final String PCMU = "PCMU/8000", PCMA = "PCMA/8000",
             OPUS = "opus/48000/2", G722 = "G722/8000";
-        private static final Map<String, List<String>> ORDERS = Map.of(
-            "9020", List.of(PCMU, PCMA, OPUS, G722),
-            "9021", List.of(PCMA, G722, PCMU, OPUS),
-            "9022", List.of(OPUS, PCMU, G722),
-            "9023", List.of(G722, OPUS, PCMA),
-            "9024", List.of(OPUS, G722, PCMA, PCMU),
-            "9025", List.of(OPUS),
-            "9026", List.of(G722),
-            "9027", List.of(OPUS, G722, PCMA, PCMU),
-            "9028", List.of(PCMA, G722, PCMU, OPUS));
+        private static final Map<String, List<String>> ORDERS = Map.ofEntries(
+            Map.entry("9020", List.of(PCMU, PCMA, OPUS, G722)),
+            Map.entry("9021", List.of(PCMA, G722, PCMU, OPUS)),
+            Map.entry("9022", List.of(OPUS, PCMU, G722)),
+            Map.entry("9023", List.of(G722, OPUS, PCMA)),
+            Map.entry("9024", List.of(OPUS, G722, PCMA, PCMU)),
+            Map.entry("9025", List.of(OPUS)),
+            Map.entry("9026", List.of(G722)),
+            Map.entry("9027", List.of(OPUS, G722, PCMA, PCMU)),
+            Map.entry("9028", List.of(PCMA, G722, PCMU, OPUS)),
+            Map.entry("9029", List.of(OPUS)),
+            Map.entry("9030", List.of(OPUS)));
         private static final Map<Integer, String> STATIC = Map.of(0, PCMU, 8, PCMA, 9, G722);
 
         static CodecOffer check(String scenario, Request request) {
             String display = ((FromHeader)request.getHeader(FromHeader.NAME)).getAddress().getDisplayName();
             // JAIN removes the surrounding quotes but keeps SIP quoted-pair escapes.
             String expected = switch (scenario) {
-                case "9024", "9026", "9027", "9028" -> null;
+                case "9024", "9026", "9027", "9028", "9029", "9030" -> null;
                 case "9025" -> "值班 \\\"A\\\" \\\\ Team";
                 default -> "测试 Alice";
             };
@@ -907,12 +923,104 @@ public final class LocalPeer implements SipListener {
                 pts.add(pt.toString());
                 maps.append("a=rtpmap:").append(pt).append(' ').append(name).append("\r\n");
             });
+            if (scenario.equals("9029") || scenario.equals("9030"))
+                maps.append("a=fmtp:").append(payload).append(" maxplaybackrate=")
+                    .append(scenario.equals("9029") ? 8000 : 48000).append("\r\n");
             return pts + "\r\n" + maps + "a=ptime:20\r\n";
         }
 
         void confirmed(int received) {
             if (received != payload) System.out.println("FAIL INVITE " + scenario + " RTP");
             else System.out.println("PASS INVITE " + scenario + " " + format.substring(0, format.indexOf('/')));
+        }
+    }
+
+    // Opus always uses a 48 kHz RTP clock. Only the actual packet TOC proves
+    // the encoded bandwidth. Start a fresh run after each acknowledged offer.
+    private static final class OpusProbe {
+        private final CodecOffer offer;
+        private final String scenario;
+        private long cseq = -1;
+        private String fromTag;
+        private int payload, sent, run, source, sequence, timestamp;
+        private boolean held, acknowledged, initial, holdSeen, resumed, failed;
+
+        OpusProbe(CodecOffer offer) {
+            this.offer = offer;
+            this.scenario = offer.scenario;
+        }
+
+        synchronized void offered(Request request, int pt, boolean hold) {
+            long next = ((CSeqHeader)request.getHeader(CSeqHeader.NAME)).getSeqNumber();
+            if (next <= cseq) return;
+            cseq = next;
+            fromTag = ((FromHeader)request.getHeader(FromHeader.NAME)).getTag();
+            payload = pt;
+            held = hold;
+            acknowledged = false;
+            run = 0;
+        }
+
+        synchronized void ack(Request request) {
+            if (acknowledged || cseq != ((CSeqHeader)request.getHeader(CSeqHeader.NAME)).getSeqNumber() ||
+                !Objects.equals(fromTag, ((FromHeader)request.getHeader(FromHeader.NAME)).getTag()) ||
+                !tag(request).equals(((ToHeader)request.getHeader(ToHeader.NAME)).getTag())) return;
+            acknowledged = true;
+            if (held && initial && !failed && !holdSeen && scenario.equals("9030")) {
+                holdSeen = true;
+                System.out.println("PASS OPUS 9030 held");
+            }
+        }
+
+        private static int configuration(ByteBuffer rtp) {
+            int flags = rtp.get(0) & 255, end = rtp.limit();
+            if ((flags & 0xc0) != 0x80) return -1;
+            if ((flags & 0x20) != 0) {
+                int padding = rtp.get(end - 1) & 255;
+                if (padding == 0) return -1;
+                end -= padding;
+            }
+            int pos = 12 + 4 * (flags & 15);
+            if ((flags & 0x10) != 0) {
+                if (pos + 4 > end) return -1;
+                pos += 4 + Short.toUnsignedInt(rtp.getShort(pos + 2)) * 4;
+            }
+            // Ignore empty payloads and TOC-only packets.
+            return pos + 1 < end ? (rtp.get(pos) & 255) >>> 3 : -1;
+        }
+
+        synchronized void echo(DatagramSocket socket, DatagramPacket packet) throws IOException {
+            if (held || !acknowledged || (packet.getData()[1] & 127) != payload) return;
+            ByteBuffer rtp = ByteBuffer.wrap(packet.getData(), 0, packet.getLength());
+            int config = configuration(rtp);
+            if (config < 0) { run = 0; return; }
+            int ssrc = rtp.getInt(8), seq = Short.toUnsignedInt(rtp.getShort(2)), stamp = rtp.getInt(4);
+            rtp.putShort(2, (short)++sent).putInt(8, ~ssrc);
+            socket.send(packet);
+
+            // RFC 6716 Table 2. Configurations 4..7 are medium band, so they
+            // satisfy neither scenario. Count only contiguous 20 ms frames.
+            boolean narrow = config <= 3 || (config >= 16 && config <= 19);
+            boolean wide = (config >= 8 && config <= 15) || config >= 20;
+            if (failed) return;
+            if (scenario.equals("9029") ? !narrow : !wide) {
+                failed = true;
+                System.out.println("FAIL OPUS " + scenario + " bandwidth");
+                return;
+            }
+            if (ssrc != source || ((seq - sequence) & 65535) != 1 || stamp - timestamp != 960) run = 0;
+            source = ssrc;
+            sequence = seq;
+            timestamp = stamp;
+            if (++run != 5) return;
+            if (!initial) {
+                initial = true;
+                offer.confirmed(payload);
+                System.out.println(narrow ? "PASS OPUS 9029 narrow" : "PASS OPUS 9030 wide");
+            } else if (holdSeen && !resumed) {
+                resumed = true;
+                System.out.println("PASS OPUS 9030 resumed wide");
+            }
         }
     }
 
@@ -923,6 +1031,7 @@ public final class LocalPeer implements SipListener {
         private final EventCheck events;
         private final PathTest path;
         private final CodecOffer codec;
+        private final OpusProbe opusProbe;
         private Incoming incoming;
         private final AtomicInteger version = new AtomicInteger();
         private volatile long finalResponse;
@@ -937,6 +1046,8 @@ public final class LocalPeer implements SipListener {
             this.events = events;
             this.path = path;
             this.codec = codec;
+            opusProbe = codec != null && (codec.scenario.equals("9029") || codec.scenario.equals("9030"))
+                ? new OpusProbe(codec) : null;
             InetAddress local = InetAddress.getByName(HOST);
             DatagramSocket control = null, rtp = null;
             for (int i = 0; i < 64; i++) {
@@ -971,6 +1082,10 @@ public final class LocalPeer implements SipListener {
                         DatagramPacket packet = new DatagramPacket(new byte[2048], 2048);
                         socket.receive(packet);
                         if (!packet.getAddress().isLoopbackAddress() || packet.getLength()<12) continue;
+                        if (opusProbe != null) {
+                            opusProbe.echo(socket, packet);
+                            continue;
+                        }
                         if (path != null && ((packet.getData()[0] & 0xc0) != 0x80 ||
                             (packet.getData()[1] & 127) != 0 || packet.getLength() == 12)) continue;
                         if (events != null || codec != null) {

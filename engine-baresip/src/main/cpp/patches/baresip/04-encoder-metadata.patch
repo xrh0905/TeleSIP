@@ -1,0 +1,169 @@
+diff --git a/include/baresip.h b/include/baresip.h
+--- a/include/baresip.h
++++ b/include/baresip.h
+@@ -1305,6 +1305,7 @@
+ 	audec_plc_h    *plch;
+ 	sdp_fmtp_enc_h *fmtp_ench;
+ 	sdp_fmtp_cmp_h *fmtp_cmph;
++	unsigned (*bandwidthh)(const uint8_t *packet); /* kHz, 0 unknown */
+ };
+ 
+ void aucodec_register(struct list *aucodecl, struct aucodec *ac);
+@@ -1481,6 +1482,8 @@
+ int  audio_update(struct audio *a);
+ int  audio_allow_devices(struct audio *a, enum sdp_dir allowed);
+ bool audio_capture_ready(const struct audio *a);
++void audio_encoder_metrics(const struct audio *a, int *bandwidth_khz,
++			   int *payload_bps);
+ int  audio_start_source(struct audio *a, struct list *ausrcl,
+ 			struct list *aufiltl);
+ void audio_stop(struct audio *a);
+diff --git a/modules/opus/opus.c b/modules/opus/opus.c
+--- a/modules/opus/opus.c
++++ b/modules/opus/opus.c
+@@ -64,6 +64,19 @@
+ 
+ 	return mbuf_printf(mb, "a=fmtp:%s %s\r\n",
+ 			   fmt->id, mirror ? fmtp_mirror : fmtp);
++}
++
++
++static unsigned packet_bandwidth(const uint8_t *packet)
++{
++	switch (opus_packet_get_bandwidth(packet)) {
++	case OPUS_BANDWIDTH_NARROWBAND:     return 4;
++	case OPUS_BANDWIDTH_MEDIUMBAND:     return 6;
++	case OPUS_BANDWIDTH_WIDEBAND:       return 8;
++	case OPUS_BANDWIDTH_SUPERWIDEBAND:  return 12;
++	case OPUS_BANDWIDTH_FULLBAND:       return 20;
++	default:                            return 0;
++	}
+ }
+ 
+ 
+@@ -79,6 +92,7 @@
+ 	.decupdh   = opus_decode_update,
+ 	.dech      = opus_decode_frm,
+ 	.plch      = opus_decode_pkloss,
++	.bandwidthh = packet_bandwidth,
+ };
+ 
+ 
+diff --git a/src/audio.c b/src/audio.c
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -58,6 +58,16 @@
+ };
+ 
+ 
++struct encoder_metrics {
++	uint64_t frame_ms;
++	uint64_t rate_ms;
++	uint64_t bytes;
++	uint32_t samples;
++	unsigned bandwidth_khz;
++	unsigned payload_bps;
++};
++
++
+ /**
+  * Audio transmit/encoder
+  *
+@@ -81,6 +91,7 @@
+ 	struct ausrc_prm ausrc_prm;   /**< Audio Source parameters         */
+ 	const struct aucodec *ac;     /**< Current audio encoder           */
+ 	struct auenc_state *enc;      /**< Audio encoder state (optional)  */
++	struct encoder_metrics metrics; /* Per sender, guarded by mtx */
+ 	struct aubuf *aubuf;          /**< Packetize outgoing stream       */
+ 	size_t aubuf_maxsz;           /**< Maximum aubuf size in [bytes]   */
+ 	RE_ATOMIC bool aubuf_started; /**< Aubuf was started flag          */
+@@ -189,6 +200,11 @@
+ 	int result = thrd_join(tx->thr.tid, NULL);
+ 	if (result != thrd_success)
+ 		debug("audio: failed to join transmit thread (%d)\n", result);
++
++	/* Also covers encoder changes, hold and source replacement. */
++	mtx_lock(tx->mtx);
++	memset(&tx->metrics, 0, sizeof(tx->metrics));
++	mtx_unlock(tx->mtx);
+ }
+ 
+ 
+@@ -298,6 +314,36 @@
+ 	}
+ 
+ 	return err;
++}
++
++
++/* Called with tx->mtx held. Count encoded payload only, before RTP/SRTP.
++ * Use PCM samples per channel for duration, not the G.722 RTP clock. */
++static void encoder_update(struct autx *tx, const struct auframe *af,
++			   const uint8_t *packet, size_t len)
++{
++	struct encoder_metrics *m = &tx->metrics;
++	uint64_t now = tmr_jiffies();
++
++	if (!af->sampc || !af->ch || !af->srate)
++		return;
++
++	if (now - m->frame_ms > 1000)
++		memset(m, 0, sizeof(*m));
++	m->frame_ms = now;
++
++	/* Opus DTX packets of one or two bytes carry no speech bandwidth. */
++	m->bandwidth_khz = len > 2 && tx->ac->bandwidthh
++		? tx->ac->bandwidthh(packet) : 0;
++	m->bytes += len;
++	m->samples += (uint32_t)(af->sampc / af->ch);
++	if (m->samples >= af->srate) {
++		m->payload_bps = (unsigned)((m->bytes * 8 * af->srate +
++					     m->samples / 2) / m->samples);
++		m->rate_ms = now;
++		m->bytes = 0;
++		m->samples = 0;
++	}
+ }
+ 
+ 
+@@ -390,6 +436,7 @@
+ 
+ 		if (len) {
+ 			mtx_lock(a->tx.mtx);
++			encoder_update(tx, af, mbuf_buf(tx->mb) + ext_len, len);
+ 			err = stream_send(a->strm, ext_len!=0, marker, -1,
+ 					  rtp_ts, tx->mb);
+ 			mtx_unlock(a->tx.mtx);
+@@ -1380,6 +1427,32 @@
+ 	return a && a->tx.ausrc && re_atomic_rlx(&a->tx.thr.run) &&
+ 		stream_is_ready(a->strm) &&
+ 		(sdp_media_dir(stream_sdpmedia(a->strm)) & SDP_SENDONLY);
++}
++
++
++void audio_encoder_metrics(const struct audio *a, int *bandwidth_khz,
++			   int *payload_bps)
++{
++	struct encoder_metrics m;
++	uint64_t now;
++
++	if (!bandwidth_khz || !payload_bps)
++		return;
++	*bandwidth_khz = *payload_bps = -1;
++	if (!audio_capture_ready(a))
++		return;
++
++	mtx_lock(a->tx.mtx);
++	m = a->tx.metrics;
++	mtx_unlock(a->tx.mtx);
++
++	now = tmr_jiffies();
++	if (now - m.frame_ms > 1000)
++		return;
++	if (m.bandwidth_khz)
++		*bandwidth_khz = (int)m.bandwidth_khz;
++	if (m.payload_bps && now - m.rate_ms <= 1500)
++		*payload_bps = (int)m.payload_bps;
+ }
+ 
+ 

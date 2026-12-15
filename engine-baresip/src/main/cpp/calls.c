@@ -302,10 +302,44 @@ static void report_flow(struct ts_call *s)
     emit(s, "flow", 0, value);
 }
 
+// Keep these indices stable. Debug stats use their bits for common formats.
+static const char *const codec_names[] = {"opus", "G722", "PCMA", "PCMU"};
+
+static int codec_index(const struct aucodec *codec)
+{
+    if (!codec || !codec->name) return -1;
+    for (size_t i = 0; i < RE_ARRAY_SIZE(codec_names); ++i)
+        if (!str_casecmp(codec->name, codec_names[i])) return (int)i;
+    return -1;
+}
+
+#ifdef TS_TEST_PCM
+static int common_codecs(const struct stream *stream)
+{
+    const struct sdp_media *media = stream_sdpmedia(stream);
+    if (!media || !sdp_media_rport(media)) return 0;
+    int mask = 0;
+    const struct le *le;
+    LIST_FOREACH(sdp_media_format_lst(media, false), le) {
+        const struct sdp_format *fmt = le->data;
+        if (!fmt->sup || !fmt->data || fmt->pt < 0 || fmt->pt > 127) continue;
+        // Static PTs can omit rtpmap. Trust only a matched local audio codec.
+        int index = codec_index(fmt->data);
+        if (index >= 0 && (!fmt->name || !str_casecmp(fmt->name, codec_names[index])))
+            mask |= 1 << index;
+    }
+    return mask;
+}
+#endif
+
 static void report_stats(struct ts_call *s)
 {
     struct audio *audio = call_audio(s->call);
     const struct stream *stream = audio_strm(audio);
+    int code = 0;
+#ifdef TS_TEST_PCM
+    code = common_codecs(stream);
+#endif
     char value[96];
     snprintf(value, sizeof(value), "%u,%u,%u,%u,%u,%u",
              stream_metric_get_tx_n_packets(stream),
@@ -313,7 +347,7 @@ static void report_stats(struct ts_call *s)
              stream_metric_get_tx_n_bytes(stream),
              stream_metric_get_rx_n_bytes(stream),
              ts_non_silent(audio, true), ts_non_silent(audio, false));
-    emit(s, "stats", 0, value);
+    emit(s, "stats", code, value);
 }
 
 static void report_quality(struct ts_call *s)
@@ -321,25 +355,23 @@ static void report_quality(struct ts_call *s)
     // The event loop owns this call until BEVENT_CALL_CLOSED. Only copy
     // numeric measurements and known codec identifiers into the JNI event.
     const struct audio *audio = call_audio(s->call);
-    const struct aucodec *ac = audio_codec(audio, true);
-    if (!ac) ac = audio_codec(audio, false);
-    const char *name = "-1";
-    static const char *const codecs[] = {"PCMA", "PCMU", "G722", "opus"};
-    for (size_t i = 0; ac && ac->name && i < RE_ARRAY_SIZE(codecs); ++i) {
-        if (!str_casecmp(ac->name, codecs[i])) {
-            name = codecs[i];
-            break;
-        }
-    }
+    const struct aucodec *tx = audio_codec(audio, true);
+    const struct aucodec *ac = tx ? tx : audio_codec(audio, false);
+    int index = codec_index(ac);
+    const char *name = index >= 0 ? codec_names[index] : "-1";
+    int bandwidth_khz = -1, payload_bps = -1;
+    if (tx && index >= 0 && may_transmit(s) && s->media_ready)
+        audio_encoder_metrics(audio, &bandwidth_khz, &payload_bps);
 
     bool active = s->established && !s->hold_pending && !s->local_hold && !s->remote_hold;
     struct rtcp_quality q;
     stream_quality(active && audio ? audio_strm(audio) : NULL, &q);
     char value[128];
-    snprintf(value, sizeof(value), "%s,%d,%d,%d,%d,%d,%d,%d",
+    snprintf(value, sizeof(value), "%s,%d,%d,%d,%d,%d,%d,%d,%d,%d",
              name, ac && ac->srate ? (int)ac->srate : -1,
              ac && ac->crate ? (int)ac->crate : -1,
-             q.rx_loss_bp, q.tx_loss_bp, q.rtt_ms, q.rx_jitter_ms, q.tx_jitter_ms);
+             q.rx_loss_bp, q.tx_loss_bp, q.rtt_ms, q.rx_jitter_ms, q.tx_jitter_ms,
+             bandwidth_khz, payload_bps);
     bool secure = s->established && !s->recovering && audio &&
                   stream_srtp_confirmed(audio_strm(audio));
     emit(s, "quality", secure ? 1 : 0, value);

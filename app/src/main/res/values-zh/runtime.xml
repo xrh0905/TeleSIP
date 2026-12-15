@@ -2,6 +2,7 @@
     <string name="media_unknown">暂无数据</string>
     <string name="media_ms">%1$d 毫秒</string>
     <string name="media_rate">%1$d kHz</string>
+    <string name="media_bitrate">%1$.1f kbit/s</string>
     <string name="media_held">已保持</string>
     <string name="media_remote_hold">对方保持</string>
     <string name="media_active">通话中</string>

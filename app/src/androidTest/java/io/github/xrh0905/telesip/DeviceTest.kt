@@ -189,7 +189,7 @@ class DeviceTest {
         val expected = when (target) {
             "9020", "9024" -> "PCMU"
             "9021", "9028" -> "PCMA"
-            "9022", "9025", "9027" -> "Opus"
+            "9022", "9025", "9027", "9029", "9030" -> "Opus"
             "9023", "9026" -> "G.722"
             else -> error("Use a local codec fixture")
         }
@@ -199,7 +199,16 @@ class DeviceTest {
             "G.722" -> Connection.AUDIO_CODEC_G722
             else -> null
         }
-        await("measured codec") { ("quality" to id) in events }
+        val hd = expected == "G.722" || expected == "Opus" && target != "9029"
+        await("current encoder metrics") {
+            var ready = false
+            main {
+                val extras = controller.calls.connection(id)?.extras
+                ready = extras?.containsKey(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS) == true &&
+                    (expected != "Opus" || extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ))
+            }
+            ready
+        }
         main {
             val c = checkNotNull(controller.calls.connection(id))
             val extras = checkNotNull(c.extras)
@@ -209,21 +218,62 @@ class DeviceTest {
             assertTrue(c.statusHints?.label.toString().contains(expected))
             assertNotNull(c.statusHints?.icon)
             assertFalse(extras.containsKey(CallExtras.SRTP))
-            assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ))
+            assertEquals(hd, c.connectionProperties and Connection.PROPERTY_HIGH_DEF_AUDIO != 0)
+            assertEquals(0, c.connectionCapabilities and (Connection.CAPABILITY_MERGE_CONFERENCE or
+                Connection.CAPABILITY_MANAGE_CONFERENCE or Connection.CAPABILITY_ADD_PARTICIPANT))
             assertFalse(extras.containsKey(Connection.EXTRA_SIP_INVITE))
+            val bandwidth = extras.getFloat(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ)
+            val bitrate = extras.getFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS)
             if (android == null) {
                 assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC))
-                assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS))
+                assertTrue(bitrate > 0f && bitrate <= 510f)
+                if (target == "9029") assertEquals(4f, bandwidth, 0f)
+                else assertTrue(bandwidth in listOf(8f, 12f, 20f))
             } else {
                 assertEquals(android, extras.getInt(Connection.EXTRA_AUDIO_CODEC))
-                assertEquals(64f, extras.getFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS), 0f)
+                assertEquals(64f, bitrate, 0f)
+                if (expected == "G.722") assertEquals(7f, bandwidth, 0f)
+                else assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ))
             }
             assertEquals(when (expected) {
                 "G.722" -> 16000
                 "Opus" -> 48000
                 else -> 8000
             }, extras.getInt(CallExtras.SAMPLE_RATE_HZ))
+            Log.i("TeleSIP.Test", "Verified codec=$expected HD=$hd bandwidth=$bandwidth kHz bitrate=$bitrate kbit/s")
         }
+        if (target == "9029" || target == "9030") {
+            val notices = checkNotNull(app.getSystemService(NotificationManager::class.java))
+            await("current Opus details in call notification") {
+                val text = notices.activeNotifications.firstOrNull { it.id == 702 }?.notification
+                    ?.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+                "Opus" in text && ("HD" in text) == hd && "kbit/s" in text
+            }
+        }
+    }
+
+    private fun verifyHdHold(id: String) {
+        val externalKey = "io.github.xrh0905.telesip.test.PRESERVE"
+        main {
+            val c = checkNotNull(controller.calls.connection(id))
+            c.putExtras(android.os.Bundle().apply { putBoolean(externalKey, true) })
+            c.onHold()
+        }
+        await("HD call on hold") { "held" to id in events }
+        main {
+            val c = checkNotNull(controller.calls.connection(id))
+            assertEquals(Connection.STATE_HOLDING, c.state)
+            assertEquals(0, c.connectionProperties and Connection.PROPERTY_HIGH_DEF_AUDIO)
+            val extras = checkNotNull(c.extras)
+            assertTrue(extras.getBoolean(externalKey))
+            assertFalse(extras.containsKey(CallExtras.CODEC))
+            assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ))
+            assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS))
+            c.onUnhold()
+        }
+        await("HD call resumed") { "resumed" to id in events }
+        verifyCodec(id, "9030")
+        main { assertTrue(checkNotNull(controller.calls.connection(id)?.extras).getBoolean(externalKey)) }
     }
 
     private fun verifyStandbyActions() {
@@ -544,6 +594,7 @@ class DeviceTest {
             await("media", 15) { events.any { it.first == "mediaReady" && it.second == id } }
             if (test == "codec") {
                 verifyCodec(id, target)
+                if (target == "9030") verifyHdHold(id)
                 if (target == "9020") {
                     main { controller.setDoNotDisturb(false); controller.setDoNotDisturb(true) }
                     assertTrue(state.doNotDisturb && state.calls == 1 && state.running)
@@ -705,7 +756,10 @@ class DeviceTest {
             val counts = counters(id)
             if (test == "audio") main {
                 val info = controller.calls.details(false).single()
-                Log.i("TeleSIP.Test", "Codec=" + info.quality?.codec + " SRTP=" + info.srtp)
+                val c = checkNotNull(controller.calls.connection(id))
+                val hd = c.connectionProperties and Connection.PROPERTY_HIGH_DEF_AUDIO != 0
+                Log.i("TeleSIP.Test", "Codec=" + info.quality?.codec + " SRTP=" + info.srtp +
+                    " HD=" + hd + " bandwidth=" + info.quality?.bandwidthKhz + " bitrate=" + info.quality?.bitrateBps)
             }
             assertTrue("RTP in both directions", counts.size >= 2 && counts[0] > 0 && counts[1] > 0)
             if (test == "audio" || test == "echo") assertTrue("Non-silent decoded frames", counts.last() > 0)

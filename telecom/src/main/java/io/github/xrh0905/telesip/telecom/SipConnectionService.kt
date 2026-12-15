@@ -81,17 +81,27 @@ class SipConnection(
     fun updateInfo(label: String, recovering: Boolean, quality: VoiceQuality?, srtp: Boolean) {
         if (finished) return
         if (statusHints?.label != label) statusHints = StatusHints(label, line.icon, null)
+        val current = quality.takeIf { state == STATE_ACTIVE && !recovering }
+        updateHd(current?.highDefinition == true)
         val fields = Bundle().apply {
             putString(CallExtras.LINE, line.label)
             putBoolean(CallExtras.RECONNECTING, recovering)
-            if (srtp) putBoolean(CallExtras.SRTP, true)
-            if (quality != null) addQuality(quality)
+            if (current != null) {
+                if (srtp) putBoolean(CallExtras.SRTP, true)
+                addQuality(current)
+            }
         }
         val keys = fields.keySet().toSet()
         val stale = publishedKeys - keys
         if (stale.isNotEmpty()) removeExtras(stale.toList())
         putExtras(fields)
         publishedKeys = keys
+    }
+
+    private fun updateHd(enabled: Boolean) {
+        val before = connectionProperties
+        val after = if (enabled) before or PROPERTY_HIGH_DEF_AUDIO else before and PROPERTY_HIGH_DEF_AUDIO.inv()
+        if (before != after) connectionProperties = after
     }
 
     fun connected() {
@@ -103,6 +113,9 @@ class SipConnection(
     fun finish(cause: Int, message: String?) {
         if (finished) return
         finished = true
+        updateHd(false)
+        if (publishedKeys.isNotEmpty()) removeExtras(publishedKeys.toList())
+        statusHints = null
         setDisconnected(DisconnectCause(cause, null, message, message))
         destroy()
     }
@@ -147,11 +160,9 @@ private fun Bundle.addQuality(q: VoiceQuality) {
         "G.722" -> Connection.AUDIO_CODEC_G722
         else -> null
     }
-    if (codec != null) {
-        putInt(Connection.EXTRA_AUDIO_CODEC, codec)
-        // Both G.711 laws and the bundled fixed-rate G.722 encoder use 64 kbit/s.
-        putFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS, 64f)
-    }
+    if (codec != null) putInt(Connection.EXTRA_AUDIO_CODEC, codec)
+    q.bitrateBps?.let { putFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS, it / 1000f) }
+    q.bandwidthKhz?.let { putFloat(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ, it.toFloat()) }
     q.sampleRateHz?.let { putInt(CallExtras.SAMPLE_RATE_HZ, it) }
     q.roundTripMs?.let { putInt(CallExtras.RTT_MS, it) }
     q.receiveLoss?.let { putInt(CallExtras.RX_LOSS_BP, it) }

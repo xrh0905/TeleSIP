@@ -95,6 +95,34 @@ class CoreTest {
         assertNull(VoiceQuality.parse("PCMA,8000"))
     }
 
+    @Test fun hdUsesAudioBandwidthAndNeverTheRtpClock() {
+        val g722 = VoiceQuality.parse("G722,16000,8000,-1,-1,-1,-1,-1,-1,64000")!!
+        assertTrue(g722.highDefinition)
+        assertEquals(7, g722.bandwidthKhz)
+        assertEquals(64000, g722.bitrateBps)
+        for (law in listOf("PCMU", "PCMA")) {
+            val narrow = VoiceQuality.parse("$law,8000,8000,-1,-1,-1,-1,-1,20,1234")!!
+            assertFalse(narrow.highDefinition)
+            assertNull(narrow.bandwidthKhz)
+            assertEquals(64000, narrow.bitrateBps)
+        }
+        val opus = "opus,48000,48000,-1,-1,-1,-1,-1"
+        for (khz in listOf(4, 6, 8, 12, 20)) {
+            val sample = VoiceQuality.parse("$opus,$khz,31360")!!
+            assertEquals(khz >= 8, sample.highDefinition)
+            assertEquals(khz, sample.bandwidthKhz)
+            assertEquals(31360, sample.bitrateBps)
+        }
+        for (suffix in listOf("", ",-1,-1", ",7,0", ",48,999999", ",0,bad")) {
+            val unknown = VoiceQuality.parse(opus + suffix)!!
+            assertFalse(unknown.highDefinition)
+            assertNull(unknown.bandwidthKhz)
+            assertNull(unknown.bitrateBps)
+        }
+        assertNull(VoiceQuality.parse("$opus,8"))
+        assertNull(VoiceQuality.parse("$opus,8,32000,more"))
+    }
+
     @Test fun configurationRoundTrip() {
         val cfg = account.copy(password = "a=b;!", port = "5061", transport = "tls", mwi = true, voicemail = "*98")
         assertNull(cfg.validate())

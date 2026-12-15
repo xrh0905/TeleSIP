@@ -49,7 +49,8 @@ try {
             $account.username = 'lab'
             $orders = @(
                 'PCMU,PCMA,opus,G722', 'PCMA,G722,PCMU,opus', 'opus,PCMU,G722', 'G722,opus,PCMA',
-                'opus,G722,PCMA,PCMU', 'opus', 'G722', 'opus,G722,PCMA,PCMU', 'PCMA,G722,PCMU,opus'
+                'opus,G722,PCMA,PCMU', 'opus', 'G722', 'opus,G722,PCMA,PCMU', 'PCMA,G722,PCMU,opus',
+                'opus', 'opus'
             )
             for ($n = 0; $n -lt $orders.Count; ++$n) {
                 $destination = [string](9020 + $n)
@@ -61,6 +62,9 @@ try {
                 if (!(Select-String -Path $out -Pattern "^PASS INVITE $destination $expected$" -Quiet) -or
                     (Select-String -Path $out -Pattern '^FAIL INVITE ' -Quiet)) { throw "Offer or media failed for $destination." }
             }
+            $proof = @(Get-Content -LiteralPath $out | Where-Object { $_ -match '^(PASS|FAIL) OPUS (9029|9030) ' })
+            $expectedProof = 'PASS OPUS 9029 narrow','PASS OPUS 9030 wide','PASS OPUS 9030 held','PASS OPUS 9030 resumed wide'
+            if (($proof -join ',') -cne ($expectedProof -join ',')) { throw "Unexpected Opus bandwidth sequence $proof" }
         }
         Invoke-LocalCase smoke -Install -Provision
         if ($MetadataOnly) {

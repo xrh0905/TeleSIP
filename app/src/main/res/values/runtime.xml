@@ -2,6 +2,7 @@
     <string name="media_unknown">N/A</string>
     <string name="media_ms">%1$d ms</string>
     <string name="media_rate">%1$d kHz</string>
+    <string name="media_bitrate">%1$.1f kbit/s</string>
     <string name="media_held">On hold</string>
     <string name="media_remote_hold">Held by other party</string>
     <string name="media_active">In call</string>
