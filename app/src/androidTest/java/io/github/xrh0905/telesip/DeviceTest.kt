@@ -266,6 +266,12 @@ class DeviceTest {
         shell("svc wifi enable")
         if (!onTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
             shell("cmd wifi connect-network AndroidWifi open")
+            // Android can prefer mobile data indefinitely when the emulator cannot reach
+            // its internet validation servers. Keep checking the app's real default route.
+            val deadline = SystemClock.elapsedRealtime() + 3000
+            while (!onTransport(NetworkCapabilities.TRANSPORT_WIFI) && SystemClock.elapsedRealtime() < deadline)
+                SystemClock.sleep(100)
+            if (!onTransport(NetworkCapabilities.TRANSPORT_WIFI)) shell("svc data disable")
         }
         await("AndroidWifi as default network", 35) { onTransport(NetworkCapabilities.TRANSPORT_WIFI) }
     }
@@ -303,6 +309,7 @@ class DeviceTest {
     }
 
     private fun switchToMobile() {
+        shell("svc data enable")
         shell("svc wifi disable")
         await("default mobile network", 25) { onTransport(NetworkCapabilities.TRANSPORT_CELLULAR) }
     }
@@ -360,7 +367,6 @@ class DeviceTest {
                 }
                 assertEquals(1, state.calls)
                 enableWifi()
-                shell("svc data enable")
             }
         }
         main { checkNotNull(controller.calls.connection(id)).onDisconnect() }
