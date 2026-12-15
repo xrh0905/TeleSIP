@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import android.telecom.Connection
+import android.telecom.PhoneAccount
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -22,6 +23,7 @@ import io.github.xrh0905.telesip.platform.SimActivity
 import io.github.xrh0905.telesip.platform.SimMonitor
 import io.github.xrh0905.telesip.platform.readRecents
 import io.github.xrh0905.telesip.telecom.CallExtras
+import io.github.xrh0905.telesip.telecom.PhoneLine
 import io.github.xrh0905.telesip.ui.MainActivity
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -30,6 +32,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Live tests require explicit opt-in, an emulator, and an ephemeral private file. */
@@ -82,6 +85,43 @@ class DeviceTest {
     @Test fun openDialer() {
         launch()
         assertNotNull(controller.state.value)
+    }
+
+    @Test fun reconcilePhoneAccounts() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("system") == "yes" &&
+            Build.HARDWARE in listOf("ranchu", "goldfish"))
+        if (Build.VERSION.SDK_INT < 35) return
+        val stored = checkNotNull(runBlocking { AccountStore(app).read() })
+        check(stored.account.server == "10.0.2.2" && stored.account.username == "lab")
+        val tm = checkNotNull(app.getSystemService(TelecomManager::class.java))
+        fun line(id: String) = PhoneLine(app, id, "Studio", "Reception", app.getColor(R.color.launcher_background))
+        val current = line(stored.id)
+        assertTrue(checkNotNull(tm.getPhoneAccount(current.handle)).isEnabled)
+        val obsolete = line(UUID.randomUUID().toString())
+        val unrelated = line("test-" + UUID.randomUUID())
+        val telOnly = line(UUID.randomUUID().toString())
+        try {
+            // The application opens its store lazily. Seed Telecom before creating the controller.
+            obsolete.register()
+            unrelated.register()
+            tm.registerPhoneAccount(PhoneAccount.builder(telOnly.handle, current.label)
+                .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
+                .setSupportedUriSchemes(listOf(PhoneAccount.SCHEME_TEL))
+                .build())
+            assertNotNull(tm.getPhoneAccount(obsolete.handle))
+            launch()
+            assertEquals(current.handle, controller.line?.handle)
+            assertEquals(LineStatus.ENABLED, state.line)
+            val remaining = tm.registeredPhoneAccounts.map { it.accountHandle }
+            assertFalse(obsolete.handle in remaining)
+            assertTrue(unrelated.handle in remaining)
+            assertTrue(telOnly.handle in remaining)
+            verifyLine()
+        } finally {
+            obsolete.unregister()
+            unrelated.unregister()
+            telOnly.unregister()
+        }
     }
 
     @Test fun restrictedHistory() {

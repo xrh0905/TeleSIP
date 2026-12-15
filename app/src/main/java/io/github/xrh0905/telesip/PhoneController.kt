@@ -106,6 +106,11 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
             val requested = store.enabled
             val stopped = requested && app.recentUserStop(store)
             if (stopped) runCatching { store.standby(false) }
+            // Only a successful, unlocked read can establish which UUID is current.
+            // Reconcile before registering to recover even when stale lines fill Telecom's quota.
+            if (current.calls == 0 && pending == null && !saving) {
+                runCatching { PhoneLine.removeObsoleteLines(app, stored?.id ?: store.recoveryHandle) }
+            }
             if (stored != null) {
                 line = phoneLine(stored.id, stored.account)
                 runCatching { line?.ensureRegistered() }

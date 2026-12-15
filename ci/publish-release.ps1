@@ -34,7 +34,16 @@ if ($ref) {
 $asset = 'release/TeleSIP.apk'
 $title = "TeleSIP $tag"
 if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
-$changes = if ($tag -ceq 'v0.1.1') {
+$changes = if ($tag -ceq 'v0.1.2') {
+    @"
+### 线路修复
+
+- 修复清除应用数据后，重新配置账户时系统电话列表可能出现多个 TeleSIP 选项的问题。
+- 在 Android 15 及以上版本，解锁并打开应用后会核对当前用户的 TeleSIP 线路。仅清理已失效的旧线路，保留现用线路、启用状态和其他应用的电话账户。配置读取失败时跳过清理。
+
+可从 v0.1.0 或 v0.1.1 正式版直接覆盖升级。无需清除数据或重新填写账户。
+"@
+} elseif ($tag -ceq 'v0.1.1') {
     @"
 ### 本版改进
 

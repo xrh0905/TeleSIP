@@ -7,9 +7,12 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.os.UserManager
 import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
+import java.util.UUID
 
 enum class LineStatus { UNKNOWN, DISABLED, ENABLED, UNAVAILABLE }
 
@@ -33,6 +36,31 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
     }
 
     fun unregister() { manager?.unregisterPhoneAccount(handle) }
+
+    companion object {
+        /** Telecom can retain our old registrations after Android clears the app's data. */
+        fun removeObsoleteLines(context: Context, keepId: String?) {
+            if (Build.VERSION.SDK_INT < 35) return
+            if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) return
+            val tm = context.getSystemService(TelecomManager::class.java) ?: return
+            val component = ComponentName(context, SipConnectionService::class.java)
+            val user = Process.myUserHandle()
+            val own = tm.registeredPhoneAccounts
+            for (account in own) {
+                val handle = account.accountHandle ?: continue
+                if (handle.componentName != component || handle.userHandle != user || handle.id == keepId) continue
+                // Only the managed, single-line format that TeleSIP has issued.
+                if (account.capabilities != PhoneAccount.CAPABILITY_CALL_PROVIDER ||
+                    account.supportedUriSchemes.size != 2 ||
+                    !account.supportsUriScheme(PhoneAccount.SCHEME_SIP) ||
+                    !account.supportsUriScheme(PhoneAccount.SCHEME_TEL)) continue
+                val id = runCatching { UUID.fromString(handle.id) }.getOrNull() ?: continue
+                if (id.version() != 4 || id.variant() != 2 || id.toString() != handle.id) continue
+                // Best effort per handle. A Telecom failure must not block the current line.
+                runCatching { tm.unregisterPhoneAccount(handle) }
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     private fun registered(): PhoneAccount? {

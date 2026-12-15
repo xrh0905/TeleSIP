@@ -39,6 +39,12 @@ try {
         function Test-LineMetadata {
             $account = @{server='10.0.2.2';username='lab';port='15088';transport='udp';lineName='Studio';codecs='PCMU'}
             Invoke-LocalCase actions -Provision
+            if ([int](& $adb -s $Serial shell getprop ro.build.version.sdk) -ge 35) {
+                $result = & $adb -s $Serial shell am instrument -w -e system yes -e class 'io.github.xrh0905.telesip.DeviceTest#reconcilePhoneAccounts' io.github.xrh0905.telesip.test/androidx.test.runner.AndroidJUnitRunner
+                $result | Set-Content "$path/line-recovery.log"
+                if (!($result -match 'OK \(1 test\)')) { throw "PhoneAccount reconciliation failed. Check $path/line-recovery.log" }
+                Write-Host 'Verified cleanup of obsolete lines and preservation of the enabled account.'
+            }
             foreach ($user in 'quiet','named','anonymous') {
                 $account.username = $user
                 $account.shortDescription = 'Reception'
