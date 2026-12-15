@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -35,12 +36,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -124,6 +127,7 @@ internal class DialInput {
 internal fun Dialer(
     state: PhoneState,
     input: DialInput,
+    onDoNotDisturb: (Boolean) -> Unit,
     onRecents: () -> Unit,
     onSettings: () -> Unit,
     onAddAccount: () -> Unit,
@@ -138,11 +142,17 @@ internal fun Dialer(
         val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         val height = maxHeight
         val gap = if (height < 650.dp) 6.dp else 10.dp
-        val keyHeight = ((height - if (wide) 110.dp else 316.dp) / 4).coerceIn(54.dp, 86.dp)
+        val extra = (if (state.account != null) 48.dp else 0.dp) +
+            (if (!state.account?.lineName.isNullOrBlank()) 20.dp else 0.dp) +
+            (if (state.account?.ignoreTlsErrors == true) 20.dp else 0.dp) +
+            (if (state.sim == SimActivity.RINGING || state.sim == SimActivity.OFFHOOK) 48.dp else 0.dp)
+        val fixedHeight = (if (wide) 85.dp else 319.dp + extra) + gap * 4
+        val keyHeight = ((height - fixedHeight) / 4).coerceIn(54.dp, 86.dp)
         val header: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth()) {
                 HomeHeader(state, onSettings, onMailbox, onRecents)
                 LineCard(state, if (state.account == null) onAddAccount else onSettings)
+                if (state.account != null) LineQuietSwitch(state.doNotDisturb, onDoNotDisturb)
                 SimNotice(state.sim, Modifier.padding(top = 8.dp))
             }
         }
@@ -272,6 +282,25 @@ internal fun SimNotice(activity: SimActivity, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun LineQuietSwitch(enabled: Boolean, onChanged: (Boolean) -> Unit) {
+    val accent = if (enabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(18.dp))
+            .toggleable(value = enabled, role = Role.Switch, onValueChange = onChanged)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Glyph(R.drawable.ic_dnd, size = 20.dp, tint = accent)
+        Text(stringResource(R.string.runtime_dnd), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        if (enabled) {
+            Text(stringResource(R.string.runtime_reply_busy), color = accent, style = MaterialTheme.typography.labelMedium)
+        }
+        Switch(checked = enabled, onCheckedChange = null)
+    }
+}
+
+@Composable
 private fun LineCard(state: PhoneState, action: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val account = state.account
@@ -312,13 +341,23 @@ private fun LineCard(state: PhoneState, action: () -> Unit) {
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    if (account == null) stringResource(R.string.add_account) else "${account.username}@${account.server}",
+                    if (account == null) stringResource(R.string.add_account)
+                    else account.lineName.ifBlank { "${account.username}@${account.authority}" },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = if (account == null) colors.onPrimaryContainer else colors.onSurface,
                 )
+                if (account != null && account.lineName.isNotBlank()) {
+                    Text(
+                        "${account.username}@${account.authority}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     when {
                         account == null -> stringResource(R.string.connect_provider)
@@ -341,11 +380,13 @@ private fun LineCard(state: PhoneState, action: () -> Unit) {
 }
 
 @Composable
-private fun NumberEntry(input: DialInput) {
+internal fun NumberEntry(input: DialInput, formatter: DialFormatter? = rememberDialFormatter()) {
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
     val label = stringResource(R.string.dial_hint)
-    val size = when (input.text.length) {
+    val raw = input.text
+    val display = remember(formatter, raw) { formatter?.format(raw) ?: raw }
+    val size = when (display.length) {
         in 0..11 -> 40.sp
         in 12..15 -> 32.sp
         in 16..22 -> 25.sp
@@ -358,6 +399,7 @@ private fun NumberEntry(input: DialInput) {
     ) {
         BasicTextField(
             state = input.state,
+            outputTransformation = formatter,
             inputTransformation = InputTransformation {
                 if (length > 1024 || asCharSequence().any(Char::isISOControl)) revertAllChanges()
             },
@@ -391,7 +433,8 @@ private fun NumberEntry(input: DialInput) {
         )
         val target = input.target
         val caption = when {
-            target != null && target.postDial.isNotEmpty() -> stringResource(R.string.dial_main, target.main)
+            target != null && target.postDial.isNotEmpty() ->
+                stringResource(R.string.dial_main, formatter?.format(target.main) ?: target.main)
             input.imported -> stringResource(R.string.review_before_call)
             input.text.isEmpty() -> stringResource(R.string.dial_help)
             else -> null

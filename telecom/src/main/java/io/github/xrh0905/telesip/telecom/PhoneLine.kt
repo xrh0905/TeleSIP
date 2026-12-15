@@ -3,6 +3,7 @@ package io.github.xrh0905.telesip.telecom
 import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,16 +13,21 @@ import android.telecom.TelecomManager
 
 enum class LineStatus { UNKNOWN, DISABLED, ENABLED, UNAVAILABLE }
 
-class PhoneLine(private val context: Context, id: String) {
+class PhoneLine(context: Context, id: String, alias: String, description: String, private val color: Int) {
     private val manager = context.getSystemService(TelecomManager::class.java)
     val handle = PhoneAccountHandle(ComponentName(context, SipConnectionService::class.java), id)
+    val label = if (alias.isBlank()) "TeleSIP" else "TeleSIP · $alias"
+    val shortDescription = description.ifBlank { alias.ifBlank { label } }
+    val icon: Icon = Icon.createWithResource(context, context.applicationInfo.icon)
 
     fun register() {
         checkNotNull(manager).registerPhoneAccount(
-            PhoneAccount.builder(handle, "TeleSIP")
+            PhoneAccount.builder(handle, label)
                 .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
                 .setSupportedUriSchemes(listOf(PhoneAccount.SCHEME_SIP, PhoneAccount.SCHEME_TEL))
-                .setShortDescription("TeleSIP")
+                .setShortDescription(shortDescription)
+                .setIcon(icon)
+                .setHighlightColor(color)
                 .build()
         )
     }
@@ -29,13 +35,28 @@ class PhoneLine(private val context: Context, id: String) {
     fun unregister() { manager?.unregisterPhoneAccount(handle) }
 
     @SuppressLint("MissingPermission")
+    private fun registered(): PhoneAccount? {
+        val tm = manager ?: return null
+        val own = if (Build.VERSION.SDK_INT >= 35) {
+            runCatching { tm.registeredPhoneAccounts.singleOrNull { it.accountHandle == handle } }.getOrNull()
+        } else null
+        return own ?: tm.getPhoneAccount(handle)
+    }
+
+    /** In-place metadata migration, including the icon resource after a package update. */
+    fun ensureRegistered() {
+        val existing = registered()
+        val oldIcon = existing?.icon
+        if (existing == null || existing.label.toString() != label ||
+            existing.shortDescription?.toString() != shortDescription || existing.highlightColor != color ||
+            oldIcon?.type != Icon.TYPE_RESOURCE || oldIcon.resId != icon.resId ||
+            oldIcon.resPackage != icon.resPackage) register()
+    }
+
+    @SuppressLint("MissingPermission")
     fun status(): LineStatus {
-        val tm = manager ?: return LineStatus.UNAVAILABLE
         return try {
-            val own = if (Build.VERSION.SDK_INT >= 35) {
-                runCatching { tm.registeredPhoneAccounts.singleOrNull { it.accountHandle == handle } }.getOrNull()
-            } else null
-            val account = own ?: tm.getPhoneAccount(handle) ?: return LineStatus.UNAVAILABLE
+            val account = registered() ?: return LineStatus.UNAVAILABLE
             if (account.isEnabled) LineStatus.ENABLED else LineStatus.DISABLED
         } catch (_: SecurityException) {
             LineStatus.UNKNOWN
@@ -53,10 +74,10 @@ class PhoneLine(private val context: Context, id: String) {
         })
     }
 
-    fun incoming(id: String, address: Uri) {
+    fun incoming(id: String, address: Uri?) {
         check(status() == LineStatus.ENABLED)
         checkNotNull(manager).addNewIncomingCall(handle, Bundle().apply {
-            putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, address)
+            if (address != null) putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, address)
             putString(SESSION_ID, id)
         })
     }

@@ -1,0 +1,339 @@
+diff --git a/include/baresip.h b/include/baresip.h
+--- a/include/baresip.h
++++ b/include/baresip.h
+@@ -276,6 +276,7 @@
+ const char   *call_peeruri(const struct call *call);
+ const char   *call_contacturi(const struct call *call);
+ const char   *call_peername(const struct call *call);
++const struct sip_msg *call_initial_invite(const struct call *call);
+ const char   *call_statename(const struct call *call);
+ const char   *call_localuri(const struct call *call);
+ const char   *call_alerturi(const struct call *call);
+@@ -826,6 +827,7 @@
+ 			   const struct stream *strm);
+ 
+ typedef int (menc_txrekey_h)(struct menc_media *m);
++typedef bool (menc_confirmed_h)(const struct menc_media *m);
+ 
+ struct menc {
+ 	struct le le;
+@@ -835,6 +837,7 @@
+ 	menc_sess_h *sessh;
+ 	menc_media_h *mediah;
+ 	menc_txrekey_h *txrekeyh;
++	menc_confirmed_h *confirmedh;
+ };
+ 
+ void menc_register(struct list *mencl, struct menc *menc);
+@@ -1578,6 +1581,7 @@
+ double stream_metric_get_rx_avg_bitrate(const struct stream *strm);
+ void stream_set_secure(struct stream *strm, bool secure);
+ bool stream_is_secure(const struct stream *strm);
++bool stream_srtp_confirmed(const struct stream *strm);
+ int  stream_start_mediaenc(struct stream *strm);
+ int  stream_start_rtcp(const struct stream *strm);
+ int  stream_enable(struct stream *strm, bool enable);
+diff --git a/src/call.c b/src/call.c
+--- a/src/call.c
++++ b/src/call.c
+@@ -473,9 +473,12 @@
+ 
+ 	case MENC_EVENT_SECURE:
+ 		if (strstr(prm, "audio")) {
++			/* An RTCP-only DTLS handshake cannot enable audio RTP. */
++			if (secure_rtcp) {
++				stream_start_rtcp(audio_strm(call->audio));
++				break;
++			}
+ 			stream_set_secure(audio_strm(call->audio), true);
+-			if (secure_rtcp)
+-				stream_start_rtcp(audio_strm(call->audio));
+ 			err = audio_update(call->audio);
+ 			if (err) {
+ 				warning("call: secure: could not"
+@@ -1833,6 +1836,13 @@
+ const char *call_peername(const struct call *call)
+ {
+ 	return call ? call->peer_name : NULL;
++}
++
++
++/* Borrowed until the initial ACK. No extra message or identity cache. */
++const struct sip_msg *call_initial_invite(const struct call *call)
++{
++	return call && !call->outgoing ? sipsess_msg(call->sess) : NULL;
+ }
+ 
+ 
+diff --git a/src/stream.c b/src/stream.c
+--- a/src/stream.c
++++ b/src/stream.c
+@@ -1517,6 +1517,16 @@
+ }
+ 
+ 
++/* The negotiated profile and the readiness flag alone are insufficient.
++ * Ask the current media context for evidence of protected RTP traffic. */
++bool stream_srtp_confirmed(const struct stream *strm)
++{
++	return stream_is_secure(strm) && stream_is_ready(strm) &&
++		strm->menc && strm->mes && strm->menc->confirmedh &&
++		strm->menc->confirmedh(strm->mes);
++}
++
++
+ /**
+  * Start the media stream RTCP
+  *
+diff --git a/modules/srtp/srtp.c b/modules/srtp/srtp.c
+--- a/modules/srtp/srtp.c
++++ b/modules/srtp/srtp.c
+@@ -42,6 +42,9 @@
+ 	struct srtp *srtp_tx, *srtp_rx;
+ 	mtx_t *mtx_tx, *mtx_rx;
+ 	RE_ATOMIC bool use_srtp;
++	RE_ATOMIC bool encrypted;
++	RE_ATOMIC bool authenticated;
++	bool negotiated;
+ 	bool mandatory;
+ 	RE_ATOMIC bool got_sdp;
+ 	char *crypto_suite;
+@@ -223,6 +226,8 @@
+ 	}
+ 	else {
+ 		lerr = srtp_encrypt(st->srtp_tx, mb);
++		if (!lerr)
++			re_atomic_rlx_set(&st->encrypted, true);
+ 	}
+ 
+ unlock_out:
+@@ -276,6 +281,8 @@
+ 	}
+ 	else {
+ 		err = srtp_decrypt(st->srtp_rx, mb);
++		if (!err)
++			re_atomic_rlx_set(&st->authenticated, true);
+ 		if (err) {
+ 			warning("srtp: failed to decrypt RTP packet"
+ 				" with %zu bytes (%m)\n", len, err);
+@@ -331,8 +338,9 @@
+ 	if (len != olen) {
+ 		warning("srtp: %s: %s: srtp keylen is %u (should be %zu)\n",
+ 			stream_name(st->strm), st->crypto_suite, olen, len);
++		mem_secclean(new_key, olen);
+ 		mem_deref(new_key);
+-		return err;
++		return EBADMSG;
+ 	}
+ 
+ 	if (olen > sizeof(st->key_rx)) {
+@@ -409,8 +417,14 @@
+ 	if (start_crypto(st, &c.key_info))
+ 		return false;
+ 
+-	sdp_enc(st, st->sdpm, c.tag, st->crypto_suite);
+-
++	if (sdp_enc(st, st->sdpm, c.tag, st->crypto_suite))
++		return false;
++
++	/* New offer/answer or rekey. Require fresh evidence in both
++	 * directions after the current keys have been installed. */
++	re_atomic_rlx_set(&st->encrypted, false);
++	re_atomic_rlx_set(&st->authenticated, false);
++	st->negotiated = true;
+ 	return true;
+ }
+ 
+@@ -424,6 +438,7 @@
+ 	if (!st)
+ 		return EINVAL;
+ 
++	st->negotiated = false;
+ 	mtx_lock(st->mtx_tx);
+ 	st->srtp_tx = mem_deref(st->srtp_tx);
+ 	mtx_unlock(st->mtx_tx);
+@@ -542,6 +557,7 @@
+ 	}
+ 
+ 	/* SDP handling */
++	st->negotiated = false;
+ 
+ 	if (sdp_media_rport(sdpm))
+ 		re_atomic_rlx_set(&st->got_sdp, true);
+@@ -573,12 +589,23 @@
+ }
+ 
+ 
++static bool media_confirmed(const struct menc_media *m)
++{
++	const struct menc_st *st = (const struct menc_st *)m;
++
++	return st->negotiated && st->uh_rtp && re_atomic_rlx(&st->got_sdp) &&
++		re_atomic_rlx(&st->use_srtp) && re_atomic_rlx(&st->encrypted) &&
++		re_atomic_rlx(&st->authenticated);
++}
++
++
+ static struct menc menc_srtp_opt = {
+ 	.id        = "srtp",
+ 	.sdp_proto = "RTP/AVP",
+ 	.sessh     = session_alloc,
+ 	.mediah    = media_alloc,
+-	.txrekeyh  = media_txrekey
++	.txrekeyh  = media_txrekey,
++	.confirmedh = media_confirmed
+ };
+ 
+ static struct menc menc_srtp_mand = {
+@@ -587,7 +614,8 @@
+ 	.sdp_proto = "RTP/SAVP",
+ 	.sessh     = session_alloc,
+ 	.mediah    = media_alloc,
+-	.txrekeyh  = media_txrekey
++	.txrekeyh  = media_txrekey,
++	.confirmedh = media_confirmed
+ };
+ 
+ static struct menc menc_srtp_mandf = {
+@@ -596,7 +624,8 @@
+ 	.sdp_proto = "RTP/SAVPF",
+ 	.sessh     = session_alloc,
+ 	.mediah    = media_alloc,
+-	.txrekeyh  = media_txrekey
++	.txrekeyh  = media_txrekey,
++	.confirmedh = media_confirmed
+ };
+ 
+ 
+diff --git a/modules/dtls_srtp/dtls_srtp.h b/modules/dtls_srtp/dtls_srtp.h
+--- a/modules/dtls_srtp/dtls_srtp.h
++++ b/modules/dtls_srtp/dtls_srtp.h
+@@ -19,6 +19,9 @@
+ 	struct udp_helper *uh_srtp;
+ 	struct udp_sock *app_sock;
+ 	bool negotiated;
++	uint8_t verified_fp[32];
++	RE_ATOMIC bool encrypted;
++	RE_ATOMIC bool authenticated;
+ 	bool is_rtp;
+ };
+ 
+diff --git a/modules/dtls_srtp/srtp.c b/modules/dtls_srtp/srtp.c
+--- a/modules/dtls_srtp/srtp.c
++++ b/modules/dtls_srtp/srtp.c
+@@ -76,6 +76,8 @@
+ 	}
+ 	else {
+ 		*err = srtp_encrypt(comp->tx->srtp, mb);
++		if (!*err)
++			re_atomic_rlx_set(&comp->encrypted, true);
+ 		if (*err) {
+ 			warning("srtp: srtp_encrypt failed (%m)\n", *err);
+ 		}
+@@ -104,6 +106,8 @@
+ 	}
+ 	else {
+ 		err = srtp_decrypt(comp->rx->srtp, mb);
++		if (!err)
++			re_atomic_rlx_set(&comp->authenticated, true);
+ 	}
+ 
+ 	if (err) {
+diff --git a/modules/dtls_srtp/dtls_srtp.c b/modules/dtls_srtp/dtls_srtp.c
+--- a/modules/dtls_srtp/dtls_srtp.c
++++ b/modules/dtls_srtp/dtls_srtp.c
+@@ -118,7 +118,7 @@
+ 
+ static bool verify_fingerprint(const struct sdp_session *sess,
+ 			       const struct sdp_media *media,
+-			       struct tls_conn *tc)
++			       struct tls_conn *tc, uint8_t verified[32])
+ {
+ 	struct pl hash;
+ 	uint8_t md_sdp[32], md_dtls[32];
+@@ -155,6 +155,7 @@
+ 		return false;
+ 	}
+ 
++	memcpy(verified, md_dtls, sizeof(md_dtls));
+ 	info("dtls_srtp: verified %r fingerprint OK\n", &hash);
+ 
+ 	return true;
+@@ -230,7 +231,8 @@
+ 	debug("dtls_srtp: established: cipher=%s\n",
+ 	      tls_cipher_name(comp->tls_conn));
+ 
+-	if (!verify_fingerprint(ds->sess->sdp, ds->sdpm, comp->tls_conn)) {
++	if (!verify_fingerprint(ds->sess->sdp, ds->sdpm, comp->tls_conn,
++				comp->verified_fp)) {
+ 		warning("dtls_srtp: could not verify remote fingerprint\n");
+ 		if (ds->sess->errorh)
+ 			ds->sess->errorh(EPIPE, ds->sess->arg);
+@@ -244,8 +246,6 @@
+ 		warning("dtls_srtp: could not get SRTP keyinfo (%m)\n", err);
+ 		return;
+ 	}
+-
+-	comp->negotiated = true;
+ 
+ 	info("dtls_srtp: ---> DTLS-SRTP complete (%s/%s) Profile=%s\n",
+ 	     sdp_media_name(ds->sdpm),
+@@ -263,7 +263,11 @@
+ 	err |= srtp_install(comp);
+ 	if (err) {
+ 		warning("dtls_srtp: srtp_install: %m\n", err);
+-	}
++		if (ds->sess->errorh)
++			ds->sess->errorh(err, ds->sess->arg);
++		return;
++	}
++	comp->negotiated = true;
+ 
+ 	if (ds->sess->eventh) {
+ 		if (re_snprintf(buf, sizeof(buf), "%s,%s",
+@@ -456,6 +460,8 @@
+ 		*mp = (struct menc_media *)st;
+ 
+  setup:
++	re_atomic_rlx_set(&st->compv[0].encrypted, false);
++	re_atomic_rlx_set(&st->compv[0].authenticated, false);
+ 	st->mux = (rtpsock == rtcpsock) || (rtcpsock == NULL);
+ 
+ 	setup = sdp_media_session_rattr(st->sdpm, st->sess->sdp, "setup");
+@@ -497,12 +503,35 @@
+ }
+ 
+ 
++static bool media_confirmed(const struct menc_media *m)
++{
++	const struct dtls_srtp *st = (const struct dtls_srtp *)m;
++	const struct comp *rtp = &st->compv[0];
++	struct pl hash;
++	uint8_t md[32];
++	size_t len = sizeof(md);
++	const char *fp;
++
++	if (!rtp->negotiated || !rtp->uh_srtp ||
++	    !re_atomic_rlx(&rtp->encrypted) ||
++	    !re_atomic_rlx(&rtp->authenticated))
++		return false;
++
++	/* A new SDP fingerprint cannot inherit the old handshake's trust. */
++	fp = sdp_media_session_rattr(st->sdpm, st->sess->sdp, "fingerprint");
++	return fp && !sdp_fingerprint_decode(fp, &hash, md, &len) &&
++		len == sizeof(md) && !pl_strcasecmp(&hash, "sha-256") &&
++		!memcmp(md, rtp->verified_fp, sizeof(md));
++}
++
++
+ static struct menc dtls_srtp = {
+ 	.id          = "dtls_srtp",
+ 	.sdp_proto   = "UDP/TLS/RTP/SAVPF",
+ 	.wait_secure = true,
+ 	.sessh       = session_alloc,
+-	.mediah      = media_alloc
++	.mediah      = media_alloc,
++	.confirmedh  = media_confirmed
+ };
+ 
+ 

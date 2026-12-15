@@ -17,7 +17,8 @@ import java.text.NumberFormat
 /** The notification contains no contact, address, tone, or SIP identifier. */
 internal data class CallDetail(
     val phase: CallPhase, val localHold: Boolean, val remoteHold: Boolean, val quality: VoiceQuality?,
-    val reconnecting: Boolean
+    val reconnecting: Boolean,
+    val srtp: Boolean = false
 )
 
 internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notification): Notification {
@@ -36,9 +37,10 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
             else -> R.string.media_dial
         }
         val q = call.quality
-        val codec = q?.codec ?: return getString(state)
-        val rate = q.sampleRateHz
-        return listOfNotNull(getString(state), codec, rate?.let { getString(R.string.media_rate, it / 1000) }).joinToString(" · ")
+        return listOfNotNull(
+            getString(state), q?.codec, q?.sampleRateHz?.let { getString(R.string.media_rate, it / 1000) },
+            if (call.srtp) "SRTP" else null,
+        ).joinToString(" · ")
     }
     val text = calls.mapIndexed { i, call ->
         val label = summary(call)
@@ -53,7 +55,7 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
     val open = PendingIntent.getActivity(this, 702, Intent(this, ReturnToCallActivity::class.java),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     val headline = calls.joinToString("  |  ", transform = ::summary).ifBlank { getString(R.string.runtime_media) }
-    return Notification.Builder(this, STANDBY_CHANNEL)
+    return Notification.Builder(this, CALL_CHANNEL)
         .setSmallIcon(R.drawable.ic_stat_call)
         .setContentTitle(getString(R.string.app_name))
         .setContentText(headline)

@@ -82,6 +82,46 @@ static int load_modules(struct ts_engine *e)
     return e->use_mwi && !e->passive_mwi ? module_load(".", "mwi") : 0;
 }
 
+static int set_audio_codecs(struct account *account, const char *names)
+{
+    // Baresip assumes 8000/1 for a bare name. Its account syntax uses
+    // PCM rate/channels, distinct from the SDP clock and packet channels
+    // (G722: 16000/1 vs 8000/1, mono Opus: 48000/1 vs 48000/2).
+    const struct list *available = baresip_aucodecl();
+    const struct aucodec *ordered[4];
+    char input[32], qualified[96];
+    size_t count = 0, used = 0;
+    if (!*names || strlen(names) >= sizeof(input)) return EINVAL;
+    str_ncpy(input, names, sizeof(input));
+    char *cursor = input, *name;
+    while ((name = strsep(&cursor, ",")) != NULL) {
+        if (!*name || count == RE_ARRAY_SIZE(ordered)) return EINVAL;
+        const struct aucodec *codec = aucodec_find(available, name, 0, 0);
+        if (!codec) return ENOTSUP;
+        for (size_t i = 0; i < count; ++i)
+            if (ordered[i] == codec) return EINVAL;
+        int n = snprintf(qualified + used, sizeof(qualified) - used, "%s%s/%u/%u",
+                         count ? "," : "", codec->name,
+                         (unsigned)codec->srate, (unsigned)codec->ch);
+        if (n < 0 || (size_t)n >= sizeof(qualified) - used) return EOVERFLOW;
+        used += (size_t)n;
+        ordered[count++] = codec;
+    }
+
+    // The account parser silently drops unknown formats, and an empty
+    // result falls back to every registered codec, including disabled ones.
+    int err = account_set_audio_codecs(account, qualified);
+    if (err) return err;
+    const struct list *selected = account_aucodecl(account);
+    if (selected == available) return ENOTSUP;
+    const struct le *entry = list_head(selected);
+    for (size_t i = 0; i < count; ++i) {
+        if (!entry || entry->data != ordered[i]) return ENOTSUP;
+        entry = entry->next;
+    }
+    return entry ? ENOTSUP : 0;
+}
+
 static int set_route(struct account *a, const char *uri, unsigned index)
 {
     if (!*uri) return 0;
@@ -123,6 +163,23 @@ static int set_nat(struct account *a, char **options)
     if (!err && *user) err = account_set_stun_user(a, user);
     if (!err && *pass) err = account_set_stun_pass(a, pass);
     return err;
+}
+
+// libre adds the surrounding quotes to From for REGISTER and INVITE.
+// Escape quoted-pairs here. The account URI and Digest identity stay unchanged.
+static int set_display_name(struct account *a, const char *name)
+{
+    if (!*name) return 0;
+    if (strlen(name) > 512) return EINVAL;  // 128 Unicode code points
+    char escaped[2 * 512 + 1];
+    char *out = escaped;
+    for (const char *p = name; *p; ++p) {
+        if ((unsigned char)*p < 0x20 || *p == 0x7f) return EINVAL;
+        if (*p == '"' || *p == '\\') *out++ = '\\';
+        *out++ = *p;
+    }
+    *out = '\0';
+    return account_set_display_name(a, escaped);
 }
 
 static void route_handler(bool ack, unsigned flags, void *arg)
@@ -168,7 +225,8 @@ static int create_account(struct ts_engine *e, char **options)
     account_set_check_origin(a, true);
     account_set_sip_autoanswer(a, false);
     account_set_sip_autoredirect(a, false);
-    err = account_set_auth_user(a, *auth ? auth : user);
+    err = set_display_name(a, option(options, "displayName"));
+    if (!err) err = account_set_auth_user(a, *auth ? auth : user);
     if (!err) err = account_set_auth_pass(a, option(options, "password"));
     if (!err) err = set_route(a, option(options, "proxy"), 0);
     if (!err) err = set_route(a, option(options, "route"), 1);
@@ -184,7 +242,7 @@ static int create_account(struct ts_engine *e, char **options)
     if (!err) err = set_nat(a, options);
     if (!err && *encryption && strcmp(encryption, "none"))
         err = account_set_mediaenc(a, encryption);
-    if (!err && *codecs) err = account_set_audio_codecs(a, codecs);
+    if (!err) err = set_audio_codecs(a, codecs);
     if (!err) err = ua_update_account(e->ua);
     if (!err && !strcmp(option(options, "nat"), "ice"))
         ua_add_extension(e->ua, "ice");

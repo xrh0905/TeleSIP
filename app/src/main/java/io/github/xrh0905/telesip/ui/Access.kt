@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.annotation.StringRes
+import io.github.xrh0905.telesip.CALL_CHANNEL
 import io.github.xrh0905.telesip.LineStatus
 import io.github.xrh0905.telesip.PhoneState
 import io.github.xrh0905.telesip.R
@@ -20,7 +21,7 @@ internal enum class Access(
     MIC(Manifest.permission.RECORD_AUDIO, R.string.microphone, R.string.mic_access),
     CALL(Manifest.permission.CALL_PHONE, R.string.phone, R.string.call_access),
     READ(Manifest.permission.READ_PHONE_NUMBERS, R.string.line_check, R.string.read_access),
-    ALERT(Manifest.permission.POST_NOTIFICATIONS, R.string.notifications, R.string.alert_access),
+    ALERT(Manifest.permission.POST_NOTIFICATIONS, R.string.notifications, R.string.runtime_notifications_access),
     LOCAL(
         if (Build.VERSION.SDK_INT >= 37) Manifest.permission.ACCESS_LOCAL_NETWORK else null,
         R.string.local_network,
@@ -32,9 +33,12 @@ internal enum class Access(
 
     companion object {
         // A disabled channel cannot be restored by requesting POST_NOTIFICATIONS again.
-        fun standbyChannelBlocked(context: Context) =
-            context.getSystemService(NotificationManager::class.java)
-                ?.getNotificationChannel(STANDBY_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        fun blockedChannels(context: Context): Set<String> {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            return listOf(STANDBY_CHANNEL, CALL_CHANNEL).filterTo(mutableSetOf()) {
+                manager?.getNotificationChannel(it)?.importance == NotificationManager.IMPORTANCE_NONE
+            }
+        }
 
         fun granted(context: Context): Set<Access> = entries.filterTo(mutableSetOf()) {
             it.permission != null &&

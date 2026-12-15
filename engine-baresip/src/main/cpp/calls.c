@@ -340,7 +340,9 @@ static void report_quality(struct ts_call *s)
              name, ac && ac->srate ? (int)ac->srate : -1,
              ac && ac->crate ? (int)ac->crate : -1,
              q.rx_loss_bp, q.tx_loss_bp, q.rtt_ms, q.rx_jitter_ms, q.tx_jitter_ms);
-    emit(s, "quality", 0, value);
+    bool secure = s->established && !s->recovering && audio &&
+                  stream_srtp_confirmed(audio_strm(audio));
+    emit(s, "quality", secure ? 1 : 0, value);
 }
 
 static int dial(struct ts_engine *e, const struct ts_command *cmd)
@@ -420,6 +422,128 @@ static void incoming_invite(struct ts_engine *e, const struct sip_msg *msg)
         (void)ua_accept(e->ua, msg);
 }
 
+enum { FROM_URI_BYTES = 1024, FROM_NAME_CHARS = 80 };
+
+// Privacy may be repeated and one field may contain multiple directives.
+static bool hide_identity(const struct sip_hdr *hdr, const struct sip_msg *msg, void *arg)
+{
+    (void)msg;
+    (void)arg;
+    struct pl token = {hdr->val.p, 0};
+    for (size_t i = 0; i <= hdr->val.l; ++i) {
+        if (i < hdr->val.l && !strchr(";, \t\r\n\"", hdr->val.p[i])) {
+            ++token.l;
+            continue;
+        }
+        if (token.l && (!pl_strcasecmp(&token, "id") || !pl_strcasecmp(&token, "user") ||
+                        !pl_strcasecmp(&token, "header") || !pl_strcasecmp(&token, "full") ||
+                        !pl_strcasecmp(&token, "name") || !pl_strcasecmp(&token, "uri")))
+            return true;
+        if (i < hdr->val.l) token.p = hdr->val.p + i + 1;
+        token.l = 0;
+    }
+    return false;
+}
+
+static bool restricted_caller(const struct sip_msg *msg)
+{
+    if (!msg || sip_msg_hdr_count(msg, SIP_HDR_FROM) != 1 ||
+        sip_msg_hdr_apply(msg, true, SIP_HDR_PRIVACY, hide_identity, NULL))
+        return true;
+
+    const struct sip_taddr *from = &msg->from;
+    if (!pl_isset(&from->auri) || from->auri.l > FROM_URI_BYTES) return true;
+    for (size_t i = 0; i < from->auri.l; ++i) {
+        unsigned char c = (unsigned char)from->auri.p[i];
+        if (c <= 0x20 || c == 0x7f) return true;
+    }
+    if (!pl_strcasecmp(&from->uri.host, "anonymous.invalid") ||
+        !pl_strcasecmp(&from->uri.host, "anonymous.invalid.")) return true;
+
+    // SIP userinfo may contain percent-encoded unreserved characters.
+    char user[64] = "";
+    if (pl_isset(&from->uri.user) && from->uri.user.l < sizeof(user))
+        re_snprintf(user, sizeof(user), "%H", uri_user_unescape, &from->uri.user);
+    return !str_casecmp(user, "anonymous") || !str_casecmp(user, "restricted") ||
+           !str_casecmp(user, "withheld");
+}
+
+static size_t display_name(const struct sip_taddr *from, char *out)
+{
+    // Use the whole From prefix. The stack's dname can omit the first
+    // words of an unquoted name and strips outer quotes before unescaping.
+    if (!from->val.p || !from->auri.p || from->auri.p <= from->val.p ||
+        from->auri.p[-1] != '<') return 0;
+    const unsigned char *p = (const unsigned char *)from->val.p;
+    const unsigned char *end = (const unsigned char *)from->auri.p - 1;
+    while (p < end && *p <= ' ') ++p;
+    while (end > p && end[-1] <= ' ') --end;
+    bool quoted = p < end && *p == '"';
+    if (quoted) {
+        if (end - p < 2 || end[-1] != '"') return 0;
+        ++p;
+        --end;
+    }
+
+    size_t used = 0;
+    for (unsigned chars = 0; p < end && chars < FROM_NAME_CHARS; ) {
+        if (quoted && *p == '\\') {
+            if (++p == end) return 0;
+        }
+        else if (*p == '"' || (!quoted && (*p == '<' || *p == '>'))) return 0;
+
+        // Decode a single scalar to reject malformed UTF-8 and truncate
+        // without cutting a multibyte character in half.
+        const unsigned char *start = p;
+        uint32_t cp = *p++;
+        if (cp >= 0x80) {
+            if (cp < 0xc2 || cp > 0xf4) return 0;
+            unsigned extra = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+            cp &= 0x3f >> extra;
+            for (unsigned j = 0; j < extra; ++j) {
+                if (p == end || (*p & 0xc0) != 0x80) return 0;
+                cp = (cp << 6) | (*p++ & 0x3f);
+            }
+            if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+                (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
+        }
+        if (cp <= 0x20 || (cp >= 0x7f && cp <= 0x9f) ||
+            cp == 0x061c || cp == 0x200b || cp == 0x200e || cp == 0x200f ||
+            (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) ||
+            cp == 0xfeff || cp == 0xfffd) {
+            if (!used || out[used - 1] == ' ') continue;
+            out[used++] = ' ';
+        }
+        else {
+            memcpy(out + used, start, (size_t)(p - start));
+            used += (size_t)(p - start);
+        }
+        ++chars;
+    }
+    return used && out[used - 1] == ' ' ? used - 1 : used;
+}
+
+static void report_incoming(struct ts_call *s)
+{
+    // Borrow the original INVITE while the dialog is ringing. This also
+    // covers delayed ICE/STUN completion and two simultaneous callers.
+    const struct sip_msg *msg = call_initial_invite(s->call);
+    if (restricted_caller(msg)) {
+        emit(s, "incoming", 1, NULL);
+        return;
+    }
+    char value[FROM_URI_BYTES + 1 + 4 * FROM_NAME_CHARS + 1];
+    size_t size = msg->from.auri.l;
+    memcpy(value, msg->from.auri.p, size);
+    size_t name = display_name(&msg->from, value + size + 1);
+    if (name) {
+        value[size++] = '\n';
+        size += name;
+    }
+    value[size] = '\0';
+    emit(s, "incoming", 0, value);
+}
+
 static void clear_call(struct ts_call *s)
 {
     tmr_cancel(&s->recovery_timeout);
@@ -444,7 +568,7 @@ void ts_call_event(struct ts_engine *e, enum bevent_ev ev, struct bevent *event)
         s->engine = e;
         s->call = call;
         make_id(s->id);
-        emit(s, "incoming", 0, call_peeruri(call));
+        report_incoming(s);
         return;
     }
     if (!s) return;

@@ -45,9 +45,11 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextRange
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.xrh0905.telesip.CALL_CHANNEL
 import io.github.xrh0905.telesip.LineStatus
 import io.github.xrh0905.telesip.PhoneState
 import io.github.xrh0905.telesip.R
+import io.github.xrh0905.telesip.STANDBY_CHANNEL
 import io.github.xrh0905.telesip.core.Account
 import io.github.xrh0905.telesip.core.RegistrationState
 import io.github.xrh0905.telesip.core.VoicemailState
@@ -72,7 +74,7 @@ class DialerTest {
     private val warnings = mutableListOf<Int>()
     private val confirmations = mutableListOf<Pair<String, Boolean>>()
     private var openedSystem = false
-    private var channelVisits = 0
+    private val channelVisits = mutableListOf<String>()
     private var loadRetries = 0
     private var profileRemovals = 0
     private val historyLoads = mutableListOf<Int>()
@@ -140,6 +142,7 @@ class DialerTest {
                         when (session.page) {
                             Page.HOME -> Dialer(
                                 phone, session.dial,
+                                onDoNotDisturb = { phone = phone.copy(doNotDisturb = it) },
                                 onRecents = { session.page = Page.RECENTS },
                                 onSettings = { session.page = Page.SETTINGS },
                                 onAddAccount = { session.edit(null) },
@@ -161,8 +164,9 @@ class DialerTest {
                             )
                             Page.SETTINGS -> SettingsPage(
                                 phone, session.granted,
-                                channelBlocked = session.channelBlocked,
-                                onChannelSettings = { channelVisits++ },
+                                blockedChannels = session.blockedChannels,
+                                onChannelSettings = { channelVisits.add(it) },
+                                onDoNotDisturb = { phone = phone.copy(doNotDisturb = it) },
                                 onBack = { session.back(phone.account) },
                                 onAccount = { session.edit(phone.account) },
                                 onRemove = { error("No removal in this fixture") },
@@ -432,23 +436,78 @@ class DialerTest {
         compose.runOnIdle { assertTrue(phone.standby) }
     }
 
-    @Test fun disabledChannelLinksToChannelSettingsWithoutRequestingPermissionAgain() {
+    @Test fun channelsShowIndependentPreferencesAndLinkToTheirOwnSettings() {
         session.granted = setOf(Access.MIC, Access.ALERT)
-        session.channelBlocked = true
+        session.blockedChannels = setOf(STANDBY_CHANNEL)
         phone = phone.copy(standby = true, running = true)
         render()
         action(R.string.settings).performClick()
         text(R.string.channel_hidden).performScrollTo().assertIsDisplayed()
         text(R.string.allow_notifications).assertDoesNotExist()
         text(R.string.channel_settings).performScrollTo().performClick()
-        text(R.string.notifications).performScrollTo().performClick()
+        text(R.string.runtime_channel).performScrollTo().assert(hasText(label(R.string.runtime_channel_off))).performClick()
+        text(R.string.runtime_call_channel).performScrollTo().assert(hasText(label(R.string.runtime_channel_on))).performClick()
         compose.runOnIdle {
-            assertEquals(2, channelVisits)
+            assertEquals(listOf(STANDBY_CHANNEL, STANDBY_CHANNEL, CALL_CHANNEL), channelVisits)
             assertTrue(session.denied == null && phone.standby && phone.running)
-            session.channelBlocked = false
+            session.blockedChannels = setOf(CALL_CHANNEL)
         }
         text(R.string.channel_hidden).assertDoesNotExist()
-        text(R.string.channel_disabled).assertDoesNotExist()
+        text(R.string.runtime_channel).assert(hasText(label(R.string.runtime_channel_on)))
+        text(R.string.runtime_call_channel).assert(hasText(label(R.string.runtime_channel_off)))
+    }
+
+    @Test fun doNotDisturbIsSharedWithoutNotificationPermissionAndLeavesCallsAlone() {
+        session.granted = setOf(Access.MIC)
+        phone = phone.copy(standby = true, running = true, sim = SimActivity.OFFHOOK, calls = 1)
+        render()
+        text(R.string.runtime_dnd).assertIsOff().performClick()
+        text(R.string.runtime_reply_busy).assertIsDisplayed()
+        text(R.string.sim_active).assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(phone.doNotDisturb && phone.standby && phone.running && phone.calls == 1)
+            assertTrue(session.denied == null && Access.ALERT !in session.granted)
+        }
+        action(R.string.settings).performClick()
+        text(R.string.runtime_dnd_detail).performScrollTo().assertIsDisplayed()
+        text(R.string.runtime_dnd).assertIsOn().performClick()
+        text(R.string.background_calls).performScrollTo().assertIsOn()
+        action(R.string.back).performClick()
+        text(R.string.runtime_dnd).assertIsOff()
+        text(R.string.runtime_reply_busy).assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(!phone.doNotDisturb && phone.standby && phone.running && phone.calls == 1)
+            assertEquals(SimActivity.OFFHOOK, phone.sim)
+            assertTrue(session.denied == null && requests.isEmpty())
+        }
+    }
+
+    @Test fun lineNameAndSipDisplayNameAreIndependentOfTheLogin() {
+        val account = checkNotNull(phone.account).copy(lineName = "Office", displayName = "Front desk",
+            shortDescription = "Building A")
+        phone = phone.copy(account = account)
+        render()
+        compose.onNodeWithText("Office").assertIsDisplayed()
+        compose.onNodeWithText("fixture@pbx.invalid").assertIsDisplayed()
+        action(R.string.settings).performClick()
+        compose.onNodeWithText("Office").assertIsDisplayed()
+        compose.onNodeWithText("fixture@pbx.invalid").assertIsDisplayed()
+        compose.onNodeWithText("Front desk", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Building A").assertIsDisplayed()
+        text(R.string.edit_account).performClick()
+        compose.onNode(hasText(label(R.string.display_name)) and hasSetTextAction())
+            .performScrollTo().performTextReplacement("Desk 2")
+        compose.onNode(hasText(label(R.string.line_name)) and hasSetTextAction())
+            .performScrollTo().performTextReplacement("Studio")
+        compose.onNode(hasText(label(R.string.line_description)) and hasSetTextAction())
+            .performScrollTo().performTextReplacement("Team line")
+        text(R.string.save).performClick()
+        compose.runOnIdle {
+            assertEquals("Desk 2", saved?.displayName)
+            assertEquals("Studio", saved?.lineName)
+            assertEquals("Team line", saved?.shortDescription)
+            assertEquals(account.username, saved?.username)
+        }
     }
 
     @Test fun revokedMicrophoneCanBeRestoredWhileStandbyIsRequested() {

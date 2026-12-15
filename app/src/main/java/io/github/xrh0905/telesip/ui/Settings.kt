@@ -33,9 +33,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.xrh0905.telesip.CALL_CHANNEL
 import io.github.xrh0905.telesip.LineStatus
 import io.github.xrh0905.telesip.PhoneState
 import io.github.xrh0905.telesip.R
+import io.github.xrh0905.telesip.STANDBY_CHANNEL
 import io.github.xrh0905.telesip.core.RegistrationState
 
 @StringRes
@@ -75,8 +77,9 @@ internal fun mailboxState(state: PhoneState): String {
 internal fun SettingsPage(
     state: PhoneState,
     access: Set<Access>,
-    channelBlocked: Boolean,
-    onChannelSettings: () -> Unit,
+    blockedChannels: Set<String>,
+    onChannelSettings: (String) -> Unit,
+    onDoNotDisturb: (Boolean) -> Unit,
     onBack: () -> Unit,
     onAccount: () -> Unit,
     onRemove: () -> Unit,
@@ -88,7 +91,7 @@ internal fun SettingsPage(
 ) {
     val account = state.account
     val colors = MaterialTheme.colorScheme
-    val hiddenChannel = channelBlocked && Access.ALERT in access
+    val hiddenChannel = STANDBY_CHANNEL in blockedChannels && Access.ALERT in access
     val needsMicrophone = state.standby && Access.MIC !in access
     Column(Modifier.widthIn(max = 640.dp).fillMaxSize().padding(horizontal = 10.dp)) {
         PageHeader(stringResource(R.string.settings), onBack)
@@ -113,16 +116,18 @@ internal fun SettingsPage(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                account.username,
+                                account.lineName.ifBlank { account.username },
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                account.authority,
+                                if (account.lineName.isBlank()) account.authority else "${account.username}@${account.authority}",
                                 color = colors.onSurfaceVariant,
                                 style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         TextButton(onClick = onAccount, enabled = state.calls == 0) {
@@ -131,6 +136,8 @@ internal fun SettingsPage(
                             Text(stringResource(R.string.edit_account))
                         }
                     }
+                    if (account.shortDescription.isNotBlank()) Detail(account.shortDescription)
+                    if (account.displayName.isNotBlank()) Detail(stringResource(R.string.runtime_from_name, account.displayName))
                     if (account.ignoreTlsErrors) TlsWarning()
                     if (state.calls > 0) Detail(stringResource(R.string.edit_after_call))
                     HorizontalDivider(color = colors.outlineVariant)
@@ -203,7 +210,7 @@ internal fun SettingsPage(
                             color = colors.tertiary,
                         )
                         if (hiddenChannel) {
-                            TextButton(onClick = onChannelSettings) {
+                            TextButton(onClick = { onChannelSettings(STANDBY_CHANNEL) }) {
                                 Text(stringResource(R.string.channel_settings))
                                 Spacer(Modifier.width(8.dp))
                                 Glyph(R.drawable.ic_out, size = 16.dp)
@@ -214,6 +221,13 @@ internal fun SettingsPage(
                             }
                         }
                     }
+                    HorizontalDivider(color = colors.outlineVariant)
+                    SwitchRow(
+                        title = stringResource(R.string.runtime_dnd),
+                        detail = stringResource(R.string.runtime_dnd_detail),
+                        checked = state.doNotDisturb,
+                        onChanged = onDoNotDisturb,
+                    )
                 }
             }
 
@@ -226,28 +240,23 @@ internal fun SettingsPage(
                         else -> true
                     }
                 }.forEach { permission ->
-                    val blocked = permission == Access.ALERT && hiddenChannel
-                    val allowed = permission in access && !blocked
+                    val allowed = permission in access
                     Row(
                         Modifier.fillMaxWidth().clickable(role = Role.Button) {
-                            when {
-                                blocked -> onChannelSettings()
-                                allowed -> onAppSettings()
-                                else -> onPermission(permission)
-                            }
+                            if (allowed) onAppSettings() else onPermission(permission)
                         }.padding(vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(permission.label), style = MaterialTheme.typography.titleSmall)
-                            Detail(stringResource(if (blocked) R.string.channel_disabled else permission.explanation))
+                            Detail(stringResource(permission.explanation))
                         }
                         if (allowed) {
                             Glyph(R.drawable.ic_check, stringResource(R.string.allowed), 22.dp, colors.primary)
                         } else {
                             Text(
-                                stringResource(if (blocked) R.string.manage_notifications else R.string.allow),
+                                stringResource(R.string.allow),
                                 color = colors.primary,
                                 style = MaterialTheme.typography.labelLarge,
                             )
@@ -258,6 +267,31 @@ internal fun SettingsPage(
                     Text(stringResource(R.string.app_settings))
                     Spacer(Modifier.width(8.dp))
                     Glyph(R.drawable.ic_out, size = 16.dp)
+                }
+            }
+
+            Section {
+                SectionTitle(stringResource(R.string.runtime_channels))
+                if (Access.ALERT !in access) Detail(stringResource(R.string.runtime_app_notifications_off))
+                for ((id, label) in listOf(
+                    STANDBY_CHANNEL to R.string.runtime_channel,
+                    CALL_CHANNEL to R.string.runtime_call_channel,
+                )) {
+                    val blocked = id in blockedChannels
+                    Row(
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) { onChannelSettings(id) }
+                            .padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(label), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            stringResource(if (blocked) R.string.runtime_channel_off else R.string.runtime_channel_on),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (blocked) colors.tertiary else colors.primary,
+                        )
+                        Glyph(R.drawable.ic_out, size = 16.dp)
+                    }
                 }
             }
 

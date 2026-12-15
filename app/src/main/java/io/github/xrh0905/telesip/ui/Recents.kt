@@ -203,6 +203,7 @@ private fun HistoryList(
     onMore: () -> Unit,
 ) {
     val context = LocalContext.current
+    val formatter = rememberDialFormatter()
     val locale = LocalConfiguration.current.locales[0]
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now(zone)
@@ -233,7 +234,7 @@ private fun HistoryList(
                 modifier = Modifier.padding(bottom = 2.dp),
                 shape = RoundedCornerShape(top, top, bottom, bottom),
             ) {
-                HistoryRow(call, times.format(Date(call.timeMillis)), onPreview)
+                HistoryRow(call, times.format(Date(call.timeMillis)), formatter, onPreview)
             }
         }
         if (more) item {
@@ -258,9 +259,10 @@ private fun resultLabel(type: Int) = when (type) {
 }
 
 @Composable
-private fun HistoryRow(call: RecentCall, time: String, onPreview: (String) -> Unit) {
+private fun HistoryRow(call: RecentCall, time: String, formatter: DialFormatter?, onPreview: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val number = remember(call.number) { historyNumber(call.number) }
+    val display = remember(number, formatter) { number?.let { formatter?.format(it) ?: it } }
     // A private presentation must not expose a cached caller name either.
     val name = remember(call.name, number) {
         call.name?.takeIf { number != null && it.isNotBlank() && historyNumber(it) != number }
@@ -305,7 +307,7 @@ private fun HistoryRow(call: RecentCall, time: String, onPreview: (String) -> Un
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    name ?: number ?: stringResource(R.string.number_private),
+                    name ?: display ?: stringResource(R.string.number_private),
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
@@ -314,9 +316,9 @@ private fun HistoryRow(call: RecentCall, time: String, onPreview: (String) -> Un
                 )
                 Text(time, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             }
-            if (name != null && number != null) {
+            if (name != null && display != null) {
                 Text(
-                    number,
+                    display,
                     style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
                     color = colors.onSurfaceVariant,
                     maxLines = 1,

@@ -1,0 +1,26 @@
+diff --git a/src/audio.c b/src/audio.c
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -655,7 +655,9 @@
+ 		return ENODATA;
+ 	}
+ 
+-	if (!lc)
++	/* A peer can switch between negotiated codecs. Do not switch
++	 * to a codec it excluded in the current offer/answer exchange. */
++	if (!lc || !lc->sup)
+ 		return ENOENT;
+ 
+ 	int ptc = aurecv_payload_type(a->aur);
+@@ -831,6 +833,11 @@
+ 					 SDP_BANDWIDTH_AS,
+ 					 AUDIO_BANDWIDTH / 1000);
+ 	}
++
++	/* An explicit account list takes precedence over the peer's
++	 * order when multiple voice codecs have been negotiated. */
++	if (aucodecl && aucodecl != baresip_aucodecl())
++		sdp_media_prefer_local_audio(stream_sdpmedia(a->strm));
+ 
+ 	/* Audio codecs */
+ 	for (le = list_head(aucodecl); le; le = le->next) {

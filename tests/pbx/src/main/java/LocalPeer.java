@@ -30,7 +30,7 @@ public final class LocalPeer implements SipListener {
     private final ScheduledExecutorService timer = Executors.newScheduledThreadPool(2);
     private final Map<String, Media> sessions = new ConcurrentHashMap<>();
     private final Map<String, Request> pending = new ConcurrentHashMap<>();
-    private final Map<String, Object> invitations = new ConcurrentHashMap<>();
+    private final Map<String, IncomingPlan> invitations = new ConcurrentHashMap<>();
     private final Map<String, Renewal> renewals = new ConcurrentHashMap<>();
     private final AtomicInteger serial = new AtomicInteger();
     private final AtomicInteger swapDialog = new AtomicInteger();
@@ -82,6 +82,7 @@ public final class LocalPeer implements SipListener {
             formats = "0\r\na=rtpmap:0 PCMU/8000\r\na=rtcp:" + media.reports.socket.getLocalPort() + "\r\n";
         if (media.path != null) formats = "0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\n";
         if (media.events != null) formats = media.events.formats();
+        if (media.codec != null) formats = media.codec.formats();
         return "v=0\r\no=fixture 1 " + media.version.incrementAndGet() + " IN IP4 " + GUEST +
             "\r\ns=lab\r\nc=IN IP4 " + GUEST + "\r\nt=0 0\r\nm=audio " + media.socket.getLocalPort() +
             " RTP/AVP " + formats + "a=" + (hold ? "inactive" : "sendrecv") + "\r\n";
@@ -140,23 +141,113 @@ public final class LocalPeer implements SipListener {
         ok.setExpires(headers.createExpiresHeader(remove ? 0 : 120));
         provider.sendResponse(ok);
         System.out.println(remove ? "Unregistered" : "Registered");
-        if (remove) invitations.remove(user);
-        Object ticket = new Object();
-        if ("inbound".equals(user) && !remove && invitations.putIfAbsent(user, ticket) == null) {
-            SipURI target = returnPath(ok, user);
-            timer.schedule(() -> {
-                if (invitations.get(user) != ticket) return;
-                try {
-                    Request invite = newRequest(target, Request.INVITE, provider.getNewCallId(),
-                        "sip:4100@" + GUEST + ":" + PORT, "sip:inbound@" + GUEST, "from1", null, 1);
-                    Media media = new Media();
-                    sessions.put(callId(invite), media);
-                    invite.setContent(sdp(media, false), headers.createContentTypeHeader("application","sdp"));
-                    provider.getNewClientTransaction(invite).sendRequest();
-                    System.out.println("Incoming test started");
-                } catch (Exception e) { System.err.println(e.getClass().getSimpleName()); }
-            }, 4, TimeUnit.SECONDS);
+        if (user != null && Set.of("inbound", "named", "anonymous", "quiet").contains(user))
+            updateIncoming(user, ok, remove);
+    }
+
+    private static final class IncomingPlan {
+        final String user;
+        volatile SipURI target;
+        volatile boolean secondPending;
+        IncomingPlan(String user) { this.user = user; }
+    }
+
+    private record Incoming(IncomingPlan plan, SipURI target, boolean second) {
+        String caller() {
+            String suffix = "@" + GUEST + ":" + PORT;
+            return switch (plan.user) {
+                case "named" -> "\"值班 \\\"Alice\\\"\" <sip:4101" + suffix + ">";
+                case "anonymous" -> "\"隐私 Bob\" <sip:4102" + suffix + ">";
+                case "quiet" -> (second ? "sip:4104" : "sip:4103") + suffix;
+                default -> "sip:4100" + suffix;
+            };
         }
+
+        String recipient() { return "sip:" + plan.user + "@" + GUEST; }
+        String fromTag() { return second ? "from2" : "from1"; }
+    }
+
+    private synchronized void updateIncoming(String user, Response ok, boolean remove) throws Exception {
+        IncomingPlan plan = invitations.get(user);
+        if (remove) {
+            if (plan != null) {
+                plan.target = null;
+                if (!plan.secondPending) invitations.remove(user, plan);
+            }
+            return;
+        }
+        // A refresh can move the UDP mapping. Keep the original deadline and
+        // use the latest observed loopback route when the scheduled call starts.
+        SipURI target = returnPath(ok, user);
+        IncomingPlan active = plan != null ? plan : new IncomingPlan(user);
+        active.target = target;
+        if (plan == null) {
+            invitations.put(user, active);
+            timer.schedule(() -> sendIncoming(active, false, 0), user.equals("quiet") ? 2500 : 4000,
+                TimeUnit.MILLISECONDS);
+        }
+        timer.schedule(() -> {
+            if (active.target == target) invitations.remove(user, active);
+        }, 120, TimeUnit.SECONDS);
+    }
+
+    private void sendIncoming(IncomingPlan plan, boolean second, int retry) {
+        if (invitations.get(plan.user) != plan) return;
+        SipURI target = plan.target;
+        if (target == null) {
+            // DND can be switched off during a brief re-registration.
+            if (retry < 12) timer.schedule(() -> sendIncoming(plan, second, retry + 1), 500, TimeUnit.MILLISECONDS);
+            else invitations.remove(plan.user, plan);
+            return;
+        }
+        if (second) plan.secondPending = false;
+        Incoming leg = new Incoming(plan, target, second);
+        Media media = null;
+        String id = null;
+        try {
+            Request invite = newRequest(target, Request.INVITE, provider.getNewCallId(),
+                leg.caller(), leg.recipient(), leg.fromTag(), null, 1);
+            if (plan.user.equals("anonymous")) invite.addHeader(headers.createHeader("Privacy", "id"));
+            id = callId(invite);
+            media = new Media();
+            media.incoming = leg;
+            sessions.put(id, media);
+            invite.setContent(sdp(media, false), headers.createContentTypeHeader("application","sdp"));
+            provider.getNewClientTransaction(invite).sendRequest();
+            System.out.println("Incoming test started");
+        } catch (Exception e) {
+            if (media != null && sessions.remove(id, media)) media.close();
+            System.err.println("Incoming test could not start");
+        }
+    }
+
+    private void incomingResponse(Response response) throws Exception {
+        String id = callId(response);
+        Media media = sessions.get(id);
+        if (media == null || media.incoming == null) return;
+        Incoming leg = media.incoming;
+        IncomingPlan plan = leg.plan;
+        boolean quietFirst = plan.user.equals("quiet") && !leg.second;
+        if (response.getStatusCode() >= 300) {
+            // Retransmitted final responses must not schedule extra calls.
+            if (!sessions.remove(id, media)) return;
+            media.close();
+            if (quietFirst && response.getStatusCode() == 486 && invitations.get(plan.user) == plan) {
+                plan.secondPending = true;
+                System.out.println("PASS quiet 486");
+                timer.schedule(() -> sendIncoming(plan, true, 0), 4, TimeUnit.SECONDS);
+            } else if (quietFirst) System.out.println("FAIL quiet expected 486");
+            return;
+        }
+        if (response.getStatusCode() != 200) return;
+        SipURI target = plan.target;
+        Request ack = newRequest(target == null ? leg.target : target, Request.ACK,
+            (CallIdHeader)response.getHeader(CallIdHeader.NAME), leg.caller(), leg.recipient(),
+            leg.fromTag(), ((ToHeader)response.getHeader(ToHeader.NAME)).getTag(), 1);
+        provider.sendRequest(ack);
+        if (!media.acks.compareAndSet(0, 1)) return;
+        if (quietFirst) System.out.println("FAIL quiet expected 486");
+        else if (!plan.user.equals("inbound")) System.out.println("PASS " + plan.user + " answered");
     }
 
     // Only dialog metadata survives a request. The test uses a fixed fake account.
@@ -325,7 +416,15 @@ public final class LocalPeer implements SipListener {
                                 return;
                             }
                         }
-                        sessions.put(id, new Media("9007".equals(destination), events, path));
+                        CodecOffer codec = null;
+                        if (CodecOffer.ORDERS.containsKey(destination)) {
+                            codec = CodecOffer.check(destination, req);
+                            if (codec == null) {
+                                provider.sendResponse(reply(req, 488));
+                                return;
+                            }
+                        }
+                        sessions.put(id, new Media("9007".equals(destination), events, path, codec));
                     }
                     Media media = sessions.get(id);
                     if (!reinvite) {
@@ -440,19 +539,18 @@ public final class LocalPeer implements SipListener {
                     if (active.notifications == 2) System.out.println("PASS MWI in-dialog Digest count=5");
                 }
             }
-            if (Request.INVITE.equals(cseq.getMethod()) && resp.getStatusCode() >= 300) {
-                Media media = sessions.remove(callId(resp));
-                if (media != null) media.close();
-            }
-            if (!Request.INVITE.equals(cseq.getMethod()) || resp.getStatusCode() != 200) return;
-            Request original = event.getClientTransaction().getRequest();
-            Request ack = newRequest((SipURI)original.getRequestURI(), Request.ACK,
-                (CallIdHeader)resp.getHeader(CallIdHeader.NAME), "sip:4100@" + GUEST + ":" + PORT,
-                "sip:inbound@" + GUEST, "from1", ((ToHeader)resp.getHeader(ToHeader.NAME)).getTag(), 1);
-            provider.sendRequest(ack);
+            if (Request.INVITE.equals(cseq.getMethod())) incomingResponse(resp);
         } catch (Exception e) { System.err.println(e.getClass().getSimpleName() + " handling response"); }
     }
-    @Override public void processTimeout(TimeoutEvent e) {}
+    @Override public void processTimeout(TimeoutEvent e) {
+        if (e.isServerTransaction() || e.getTimeout() != Timeout.TRANSACTION) return;
+        Request request = e.getClientTransaction().getRequest();
+        if (!Request.INVITE.equals(request.getMethod())) return;
+        String id = callId(request);
+        Media media = sessions.get(id);
+        if (media != null && media.incoming != null && media.acks.get() == 0 && sessions.remove(id, media))
+            media.close();
+    }
     @Override public void processIOException(IOExceptionEvent e) {}
     @Override public void processTransactionTerminated(TransactionTerminatedEvent e) {}
     @Override public void processDialogTerminated(DialogTerminatedEvent e) {}
@@ -728,12 +826,104 @@ public final class LocalPeer implements SipListener {
         }
     }
 
+    // Compare the m= payload order, not the order of a=rtpmap declarations.
+    // Only 9024 restricts the answer to PCMU regardless of client preference.
+    private record CodecOffer(String scenario, int payload, String format, Map<Integer, String> answer) {
+        private static final String PCMU = "PCMU/8000", PCMA = "PCMA/8000",
+            OPUS = "opus/48000/2", G722 = "G722/8000";
+        private static final Map<String, List<String>> ORDERS = Map.of(
+            "9020", List.of(PCMU, PCMA, OPUS, G722),
+            "9021", List.of(PCMA, G722, PCMU, OPUS),
+            "9022", List.of(OPUS, PCMU, G722),
+            "9023", List.of(G722, OPUS, PCMA),
+            "9024", List.of(OPUS, G722, PCMA, PCMU),
+            "9025", List.of(OPUS),
+            "9026", List.of(G722),
+            "9027", List.of(OPUS, G722, PCMA, PCMU),
+            "9028", List.of(PCMA, G722, PCMU, OPUS));
+        private static final Map<Integer, String> STATIC = Map.of(0, PCMU, 8, PCMA, 9, G722);
+
+        static CodecOffer check(String scenario, Request request) {
+            String display = ((FromHeader)request.getHeader(FromHeader.NAME)).getAddress().getDisplayName();
+            // JAIN removes the surrounding quotes but keeps SIP quoted-pair escapes.
+            String expected = switch (scenario) {
+                case "9024", "9026", "9027", "9028" -> null;
+                case "9025" -> "值班 \\\"A\\\" \\\\ Team";
+                default -> "测试 Alice";
+            };
+            if (!Objects.equals(display, expected)) {
+                System.out.println("FAIL INVITE " + scenario + " display");
+                return null;
+            }
+            byte[] body = request.getRawContent();
+            CodecOffer offer = body == null ? null : parse(scenario, new String(body, StandardCharsets.US_ASCII));
+            if (offer == null) System.out.println("FAIL INVITE " + scenario + " codecs");
+            return offer;
+        }
+
+        private static CodecOffer parse(String scenario, String sdp) {
+            List<Integer> payloads = new ArrayList<>();
+            Map<Integer, String> mappings = new HashMap<>();
+            boolean audio = false;
+            for (String line : sdp.split("\\R")) {
+                if (line.startsWith("m=")) {
+                    audio = line.startsWith("m=audio ");
+                    if (!audio) continue;
+                    String[] m = line.split("\\s+");
+                    if (!payloads.isEmpty() || m.length < 4 || m[1].equals("0")) return null;
+                    for (int i = 3; i < m.length; i++) {
+                        if (!m[i].matches("[0-9]{1,3}")) return null;
+                        int pt = Integer.parseInt(m[i]);
+                        if (pt > 127 || payloads.contains(pt)) return null;
+                        payloads.add(pt);
+                    }
+                } else if (audio && line.startsWith("a=rtpmap:")) {
+                    String[] map = line.substring(9).split("\\s+");
+                    if (map.length != 2 || !map[0].matches("[0-9]{1,3}")) return null;
+                    int pt = Integer.parseInt(map[0]);
+                    if (!payloads.contains(pt) || mappings.put(pt, map[1]) != null) return null;
+                }
+            }
+            List<String> order = ORDERS.get(scenario);
+            String selected = scenario.equals("9024") ? PCMU : order.getFirst();
+            boolean reverse = scenario.equals("9027") || scenario.equals("9028");
+            LinkedHashMap<Integer, String> answer = new LinkedHashMap<>();
+            int index = 0, chosen = -1;
+            for (int pt : payloads) {
+                String format = mappings.getOrDefault(pt, STATIC.get(pt));
+                if (format == null || (pt < 96 && !format.equalsIgnoreCase(STATIC.get(pt)))) return null;
+                if (format.matches("(?i)telephone-event/(8000|48000)")) continue;
+                if (index >= order.size() || !order.get(index++).equalsIgnoreCase(format)) return null;
+                if (selected.equalsIgnoreCase(format)) chosen = pt;
+                if (reverse || pt == chosen) answer.putFirst(pt, order.get(index - 1));
+            }
+            return index == order.size() && chosen >= 0 ? new CodecOffer(scenario, chosen, selected, answer) : null;
+        }
+
+        String formats() {
+            StringJoiner pts = new StringJoiner(" ");
+            StringBuilder maps = new StringBuilder();
+            answer.forEach((pt, name) -> {
+                pts.add(pt.toString());
+                maps.append("a=rtpmap:").append(pt).append(' ').append(name).append("\r\n");
+            });
+            return pts + "\r\n" + maps + "a=ptime:20\r\n";
+        }
+
+        void confirmed(int received) {
+            if (received != payload) System.out.println("FAIL INVITE " + scenario + " RTP");
+            else System.out.println("PASS INVITE " + scenario + " " + format.substring(0, format.indexOf('/')));
+        }
+    }
+
     private static class Media {
         private static final int SSRC = 0x2a931580;
         private final DatagramSocket socket;
         private final Reports reports;
         private final EventCheck events;
         private final PathTest path;
+        private final CodecOffer codec;
+        private Incoming incoming;
         private final AtomicInteger version = new AtomicInteger();
         private volatile long finalResponse;
         private volatile int swapIndex;
@@ -741,11 +931,12 @@ public final class LocalPeer implements SipListener {
         private volatile boolean invalidAnswer;
         private volatile boolean repeatAnswer;
         private final AtomicInteger acks = new AtomicInteger();
-        Media() throws IOException { this(false, null, null); }
+        Media() throws IOException { this(false, null, null, null); }
 
-        Media(boolean quality, EventCheck events, PathTest path) throws IOException {
+        Media(boolean quality, EventCheck events, PathTest path, CodecOffer codec) throws IOException {
             this.events = events;
             this.path = path;
+            this.codec = codec;
             InetAddress local = InetAddress.getByName(HOST);
             DatagramSocket control = null, rtp = null;
             for (int i = 0; i < 64; i++) {
@@ -782,15 +973,18 @@ public final class LocalPeer implements SipListener {
                         if (!packet.getAddress().isLoopbackAddress() || packet.getLength()<12) continue;
                         if (path != null && ((packet.getData()[0] & 0xc0) != 0x80 ||
                             (packet.getData()[1] & 127) != 0 || packet.getLength() == 12)) continue;
-                        if (events != null) {
+                        if (events != null || codec != null) {
                             ByteBuffer rtpFrame = ByteBuffer.wrap(packet.getData(), 0, packet.getLength());
-                            events.accept(rtpFrame);
-                            // Mirror only negotiated Opus frames, with an independent SSRC and
+                            if (events != null) events.accept(rtpFrame);
+                            int pt = rtpFrame.get(1) & 127;
+                            boolean audio = events != null ? pt == events.opus : codec.answer.containsKey(pt);
+                            // Mirror only negotiated audio frames, with an independent SSRC and
                             // sequence counter. Never echo keypad events or retain media.
-                            if ((rtpFrame.get(0) & 0xc0) == 0x80 && (rtpFrame.get(1) & 127) == events.opus &&
+                            if ((rtpFrame.get(0) & 0xc0) == 0x80 && audio &&
                                 packet.getLength() > 12) {
                                 rtpFrame.putShort(2, (short)++seq).putInt(8, ~rtpFrame.getInt(8));
                                 socket.send(packet);
+                                if (codec != null && seq == 1) codec.confirmed(pt);
                             }
                             continue;
                         }

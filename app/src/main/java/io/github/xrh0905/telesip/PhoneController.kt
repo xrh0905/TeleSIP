@@ -40,6 +40,7 @@ data class PhoneState(
     val registration: RegistrationState = RegistrationState.OFFLINE,
     val error: String? = null,
     val standby: Boolean = false,
+    val doNotDisturb: Boolean = false,
     val running: Boolean = false,
     val voicemail: VoicemailState = VoicemailState(),
     val mwiError: Int? = null,
@@ -106,13 +107,14 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
             val stopped = requested && app.recentUserStop(store)
             if (stopped) runCatching { store.standby(false) }
             if (stored != null) {
-                line = PhoneLine(app, stored.id)
-                if (line?.status() == LineStatus.UNAVAILABLE) runCatching { line?.register() }
+                line = phoneLine(stored.id, stored.account)
+                runCatching { line?.ensureRegistered() }
             }
             current = current.copy(
                 loaded = true, account = stored?.account,
                 line = line?.status() ?: LineStatus.UNAVAILABLE,
                 standby = requested && !stopped && stored != null,
+                doNotDisturb = stored != null && store.doNotDisturb,
                 error = when {
                     stopped -> app.getString(R.string.runtime_boot)
                     requested && !microphone -> app.getString(R.string.runtime_microphone)
@@ -160,15 +162,19 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
 
     fun delete() { change(null) }
 
+    private fun phoneLine(id: String, account: Account?) =
+        PhoneLine(app, id, account?.lineName.orEmpty(), account?.shortDescription.orEmpty(),
+            app.getColor(R.color.launcher_background))
+
     private fun change(account: Account?): Boolean {
         if (!current.loaded || saving) return show(R.string.runtime_overlap)
         if (current.loadFailed && account != null) return show(R.string.runtime_save)
         if (current.calls > 0 || pending != null) return show(R.string.runtime_busy)
         saving = true
         if (account == null) setStandby(false)
-        val old = line ?: store.recoveryHandle?.let { PhoneLine(app, it) }
+        val old = line ?: store.recoveryHandle?.let { phoneLine(it, current.account) }
         val id = old?.handle?.id ?: UUID.randomUUID().toString()
-        val next = account?.let { PhoneLine(app, id) }
+        val next = account?.let { phoneLine(id, it) }
         scope.launch {
             try {
                 next?.register()
@@ -176,10 +182,12 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
                 if (account == null) runCatching { old?.unregister() }
                 line = next
                 current = current.copy(account = account, loadFailed = false, line = next?.status() ?: LineStatus.UNAVAILABLE,
+                    doNotDisturb = account != null && current.doNotDisturb,
                     error = null, voicemail = VoicemailState(), mwiError = null)
                 registration.reset()
             } catch (_: Exception) {
                 if (old == null) runCatching { next?.unregister() }
+                else if (next != null) runCatching { old.register() }
                 current = current.copy(error = app.getString(R.string.runtime_save))
                 show(R.string.runtime_save)
             } finally {
@@ -203,6 +211,12 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
         } catch (_: RuntimeException) {
             standbyChanged(false, failed = true)
         }
+    }
+
+    fun setDoNotDisturb(enabled: Boolean) {
+        if (!current.loaded || current.account == null || saving || current.doNotDisturb == enabled) return
+        if (runCatching { store.setDoNotDisturb(enabled) }.isFailure) { show(R.string.runtime_save); return }
+        current = current.copy(doNotDisturb = enabled)
     }
 
     fun setStandby(enabled: Boolean) {

@@ -1,13 +1,16 @@
 package io.github.xrh0905.telesip.telecom
 
 import android.net.Uri
+import android.os.Bundle
 import android.telecom.CallEndpoint
 import android.telecom.Connection
 import android.telecom.ConnectionRequest
 import android.telecom.ConnectionService
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
+import android.telecom.StatusHints
 import android.telecom.TelecomManager
+import io.github.xrh0905.telesip.core.VoiceQuality
 
 interface TelecomHost { val telecom: TelecomDelegate }
 
@@ -49,14 +52,46 @@ interface CallControls {
     fun endpoint(endpoint: CallEndpoint)
 }
 
-class SipConnection(private val controls: CallControls, incoming: Boolean, address: Uri) : Connection() {
+class SipConnection(
+    private val controls: CallControls,
+    private val line: PhoneLine,
+    incoming: Boolean,
+    address: Uri,
+    callerName: String?,
+    restricted: Boolean
+) : Connection() {
     private var finished = false
+    private var publishedKeys = emptySet<String>()
     init {
-        setAddress(address, TelecomManager.PRESENTATION_ALLOWED)
+        if (incoming && restricted) {
+            setAddress(null, TelecomManager.PRESENTATION_RESTRICTED)
+            setCallerDisplayName(null, TelecomManager.PRESENTATION_RESTRICTED)
+        } else {
+            setAddress(address, TelecomManager.PRESENTATION_ALLOWED)
+            if (incoming && callerName != null)
+                setCallerDisplayName(callerName, TelecomManager.PRESENTATION_ALLOWED)
+        }
         setAudioModeIsVoip(true)
         connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_MUTE
         setInitializing()
         if (incoming) setRinging() else setDialing()
+    }
+
+    /** Never replace extras supplied by Telecom or another InCallService. */
+    fun updateInfo(label: String, recovering: Boolean, quality: VoiceQuality?, srtp: Boolean) {
+        if (finished) return
+        if (statusHints?.label != label) statusHints = StatusHints(label, line.icon, null)
+        val fields = Bundle().apply {
+            putString(CallExtras.LINE, line.label)
+            putBoolean(CallExtras.RECONNECTING, recovering)
+            if (srtp) putBoolean(CallExtras.SRTP, true)
+            if (quality != null) addQuality(quality)
+        }
+        val keys = fields.keySet().toSet()
+        val stale = publishedKeys - keys
+        if (stale.isNotEmpty()) removeExtras(stale.toList())
+        putExtras(fields)
+        publishedKeys = keys
     }
 
     fun connected() {
@@ -86,4 +121,41 @@ class SipConnection(private val controls: CallControls, incoming: Boolean, addre
     override fun onPostDialContinue(proceed: Boolean) = controls.confirm(proceed)
     override fun onMuteStateChanged(isMuted: Boolean) = controls.mute(isMuted)
     override fun onCallEndpointChanged(callEndpoint: CallEndpoint) = controls.endpoint(callEndpoint)
+}
+
+/** Per-call telemetry only. Never include URIs, SIP headers, credentials or keypad input. */
+object CallExtras {
+    private const val PREFIX = "io.github.xrh0905.telesip.extra."
+    const val LINE = PREFIX + "LINE"
+    const val CODEC = PREFIX + "CODEC"
+    const val SAMPLE_RATE_HZ = PREFIX + "SAMPLE_RATE_HZ"
+    const val RECONNECTING = PREFIX + "RECONNECTING"
+    const val SRTP = PREFIX + "SRTP"
+    const val RTT_MS = PREFIX + "RTT_MS"
+    const val RX_LOSS_BP = PREFIX + "RX_LOSS_BP"
+    const val TX_LOSS_BP = PREFIX + "TX_LOSS_BP"
+    const val RX_JITTER_MS = PREFIX + "RX_JITTER_MS"
+    const val TX_JITTER_MS = PREFIX + "TX_JITTER_MS"
+}
+
+private fun Bundle.addQuality(q: VoiceQuality) {
+    q.codec?.let { putString(CallExtras.CODEC, it) }
+    // Android has no Opus enum. A sample/clock rate is not the codec bandwidth.
+    val codec = when (q.codec) {
+        "PCMU" -> Connection.AUDIO_CODEC_G711U
+        "PCMA" -> Connection.AUDIO_CODEC_G711A
+        "G.722" -> Connection.AUDIO_CODEC_G722
+        else -> null
+    }
+    if (codec != null) {
+        putInt(Connection.EXTRA_AUDIO_CODEC, codec)
+        // Both G.711 laws and the bundled fixed-rate G.722 encoder use 64 kbit/s.
+        putFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS, 64f)
+    }
+    q.sampleRateHz?.let { putInt(CallExtras.SAMPLE_RATE_HZ, it) }
+    q.roundTripMs?.let { putInt(CallExtras.RTT_MS, it) }
+    q.receiveLoss?.let { putInt(CallExtras.RX_LOSS_BP, it) }
+    q.sendLoss?.let { putInt(CallExtras.TX_LOSS_BP, it) }
+    q.receiveJitterMs?.let { putInt(CallExtras.RX_JITTER_MS, it) }
+    q.sendJitterMs?.let { putInt(CallExtras.TX_JITTER_MS, it) }
 }

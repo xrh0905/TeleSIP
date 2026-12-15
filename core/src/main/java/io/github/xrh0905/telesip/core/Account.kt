@@ -22,7 +22,10 @@ data class Account(
     val playRemoteTones: Boolean = false,
     val mwiTarget: String = "",
     val mwiPassive: Boolean = false,
-    val ignoreTlsErrors: Boolean = false
+    val ignoreTlsErrors: Boolean = false,
+    val displayName: String = "",
+    val lineName: String = "",
+    val shortDescription: String = ""
 ) {
     override fun toString() = "Account(redacted)"
 
@@ -34,6 +37,9 @@ data class Account(
     fun validate(): String? {
         if (!isHost(server)) return "server"
         if (!username.matches(Regex("""[a-zA-Z0-9!~*'()+._-]{1,255}"""))) return "username"
+        if (!displayName.isValidLabel(128)) return "displayName"
+        if (!lineName.isValidLabel(40)) return "lineName"
+        if (!shortDescription.isValidLabel(80)) return "shortDescription"
         if (port.isNotEmpty() && (!port.all(Char::isDigit) || port.toIntOrNull() !in 1..65535)) return "port"
         if (transport !in setOf("auto", "udp", "tcp", "tls")) return "transport"
         if (encryption !in setOf("none", "srtp", "srtp-mand", "dtls_srtp")) return "encryption"
@@ -80,7 +86,8 @@ data class Account(
         "encryption" to encryption, "codecs" to codecs, "dtmf" to dtmf,
         "voicemail" to voicemail, "mwi" to mwi.toString(), "playRemoteTones" to playRemoteTones.toString(),
         "mwiTarget" to mwiTarget, "mwiPassive" to mwiPassive.toString(),
-        "ignoreTlsErrors" to ignoreTlsErrors.toString()
+        "ignoreTlsErrors" to ignoreTlsErrors.toString(), "displayName" to displayName, "lineName" to lineName,
+        "shortDescription" to shortDescription
     )
 
     companion object {
@@ -94,7 +101,8 @@ data class Account(
                     getValue("encryption"), getValue("codecs"), getValue("dtmf"), getValue("voicemail"),
                     getValue("mwi").toBooleanStrict(), getValue("playRemoteTones").toBooleanStrict(),
                     getValue("mwiTarget"), getValue("mwiPassive").toBooleanStrict(),
-                    getValue("ignoreTlsErrors").toBooleanStrict()
+                    getValue("ignoreTlsErrors").toBooleanStrict(), getValue("displayName"), getValue("lineName"),
+                    getValue("shortDescription")
                 )
             }
         }

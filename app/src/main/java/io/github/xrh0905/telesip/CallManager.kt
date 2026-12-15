@@ -9,7 +9,6 @@ import android.telecom.CallEndpoint
 import android.telecom.Connection
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
-import android.telecom.StatusHints
 import androidx.core.net.toUri
 import io.github.xrh0905.telesip.core.*
 import io.github.xrh0905.telesip.engine.SipEvent
@@ -65,20 +64,30 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
     private fun incoming(event: SipEvent) {
         if (event.id in live) return
-        if (!owner.accepting || live.size >= 2 || !state.running || !state.standby) {
-            owner.send(SipCommand.Reject(event.id))
+        if (state.doNotDisturb || !owner.accepting || live.size >= 2 || !state.running || !state.standby) {
+            // Local busy only. Do not withdraw registration or cancel another fork of the call.
+            owner.send(SipCommand.Reject(event.id, 486))
             return
         }
-        val remote = event.value.substringAfter('<').substringBefore('>').take(1024)
-        val number = Uri.decode(remote.substringAfter(':').substringBefore('@').substringBefore(';'))
-        val display = if (number.matches(Regex("[+]?[0-9*#]{1,64}"))) Uri.fromParts("tel", number, null)
-            else Uri.fromParts("sip", remote.substringAfter(':').substringBefore(';').substringBefore('?')
-                .filter { it.code in 33..126 }.ifBlank { "anonymous" }, null)
-        val call = ManagedCall(event.id, true, display, display, "", "")
+        // The native parser has already separated the From address and its optional display name.
+        // For an anonymous caller do not even put a real address in Telecom's request extras.
+        val remote = event.value.substringBefore('\n').substringAfter('<').substringBefore('>').take(1024)
+        val identity = remote.substringAfter(':').substringBefore(';').substringBefore('?')
+        val user = Uri.decode(identity.substringBefore('@'))
+        val restricted = event.code != 0 || user.isBlank() || user.equals("anonymous", ignoreCase = true)
+        val display = when {
+            restricted -> Uri.EMPTY
+            user.matches(Regex("[+]?[0-9*#]{1,64}")) -> Uri.fromParts("tel", user, null)
+            '@' in identity && ':' !in identity.substringBefore('@') && identity.all { it.code in 33..126 } ->
+                Uri.fromParts("sip", identity, null)
+            else -> Uri.EMPTY
+        }
+        val name = if (restricted) null else callerLabel(event.value.substringAfter('\n', ""))
+        val call = ManagedCall(event.id, true, display, display, "", "", name, restricted)
         live[event.id] = call
         update()
         try {
-            checkNotNull(owner.line).incoming(event.id, display)
+            checkNotNull(owner.line).incoming(event.id, display.takeUnless { it == Uri.EMPTY })
         } catch (_: RuntimeException) {
             call.end(DisconnectCause.ERROR)
         }
@@ -170,7 +179,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
     private inner class ManagedCall(
         val id: String, incoming: Boolean, val address: Uri, private val display: Uri,
-        private val destination: String, suffix: String
+        private val destination: String, suffix: String, private val callerName: String? = null,
+        private val restricted: Boolean = false
     ) : CallControls, DialOutput {
         val session = CallSession(id, incoming, PostDial(suffix, this@CallManager, this))
         val onDemand = !state.running
@@ -183,6 +193,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         private var sipStarted = incoming
         private var muted = false
         private var quality: VoiceQuality? = null
+        private var srtp = false
+        private var ringing = false
         private var mediaTimeout = false
         private val recovery = MediaRecovery(
             this@CallManager,
@@ -192,8 +204,10 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                 session.recovery(active)
                 if (active) {
                     quality = null
+                    srtp = false
                     silence()
                 }
+                else requestQuality()
                 owner.diagnostics?.invoke(if (active) "reconnecting" else "reconnected", id, 0, "")
                 refreshStatus()
             },
@@ -220,19 +234,47 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         private fun watchMedia(resumed: Boolean = false) {
             recovery.watch(session.monitorMedia, resumed)
-            if (session.recovering) refreshStatus()
+            if (!session.monitorMedia) {
+                quality = null
+                srtp = false
+            } else if (quality == null || resumed) requestQuality()
+            refreshStatus()
         }
 
         private fun refreshStatus() {
-            connection?.statusHints = if (session.recovering && session.monitorMedia)
-                StatusHints(app.getString(R.string.media_reconnecting), null, null) else null
             updateRecovery()
+            val c = connection ?: return
+            if (session.terminal) return
+            val recovering = session.recovering && session.monitorMedia
+            val status = when {
+                recovering -> R.string.media_reconnecting
+                session.localHold -> R.string.media_held
+                session.remoteHold -> R.string.media_remote_hold
+                session.phase == CallPhase.RINGING -> R.string.line_incoming
+                session.phase == CallPhase.ANSWERING -> R.string.media_answer
+                session.phase == CallPhase.EARLY_MEDIA -> R.string.media_early
+                session.phase == CallPhase.ACTIVE -> R.string.media_active
+                ringing -> R.string.line_ringing
+                else -> R.string.media_dial
+            }
+            val info = quality.takeIf { session.monitorMedia && !recovering }
+            val hint = when {
+                recovering -> app.getString(status)
+                info?.codec != null -> listOfNotNull(owner.line?.label, info.codec, "SRTP".takeIf { srtp })
+                    .joinToString(" · ")
+                else -> listOfNotNull(owner.line?.label, app.getString(status)).joinToString(" · ")
+            }
+            c.updateInfo(hint, recovering, info, info != null && srtp)
+        }
+
+        private fun requestQuality() {
+            if (session.monitorMedia && !session.recovering) owner.send(SipCommand.Quality(id))
         }
 
         fun detail(request: Boolean): CallDetail {
-            if (request && session.monitorMedia && !session.recovering) owner.send(SipCommand.Quality(id))
+            if (request) requestQuality()
             return CallDetail(session.phase, session.localHold, session.remoteHold,
-                quality.takeUnless { session.recovering }, session.recovering)
+                quality.takeUnless { session.recovering }, session.recovering, srtp)
         }
 
         private fun limit(ms: Long) {
@@ -248,9 +290,10 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         fun attach(): Connection? {
             if (!session.attach()) return null
-            val c = SipConnection(this, session.incoming, display)
+            val c = SipConnection(this, checkNotNull(owner.line), session.incoming, display, callerName, restricted)
             connection = c
             session.focus(focus)
+            refreshStatus()
             limit(120_000)
             if (!session.incoming) {
                 if (!startMedia() || !owner.send(SipCommand.Dial(id, destination))) {
@@ -278,6 +321,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         override fun answer() {
             if (!session.answer()) return
+            refreshStatus()
             limit(30_000)
             if (!startMedia() || !owner.send(SipCommand.Answer(id))) end(DisconnectCause.ERROR)
         }
@@ -382,8 +426,12 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         fun event(event: SipEvent) {
             if (session.terminal && event.signal != Signal.CLOSED) return
             when (event.signal) {
-                Signal.RINGING -> connection?.setRingbackRequested(true)
-                Signal.PROGRESS -> { session.progress(); connection?.setRingbackRequested(false) }
+                Signal.RINGING -> {
+                    ringing = true
+                    connection?.setRingbackRequested(true)
+                    refreshStatus()
+                }
+                Signal.PROGRESS -> { session.progress(); connection?.setRingbackRequested(false); refreshStatus() }
                 Signal.ESTABLISHED -> if (session.establish()) {
                     timeout?.invoke()
                     connection?.setRingbackRequested(false)
@@ -408,7 +456,15 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                 Signal.REMOTE_HELD -> { session.remoteHold(true); watchMedia(); silence() }
                 Signal.REMOTE_RESUMED -> { session.remoteHold(false); watchMedia() }
                 Signal.DTMF -> remoteTone(event.value.firstOrNull())
-                Signal.QUALITY -> quality = VoiceQuality.parse(event.value)
+                Signal.QUALITY -> if (session.monitorMedia && !session.recovering) {
+                    val sample = VoiceQuality.parse(event.value)
+                    val secure = event.code == 1 && sample != null
+                    if (quality != sample || srtp != secure) {
+                        quality = sample
+                        srtp = secure
+                        refreshStatus()
+                    }
+                }
                 Signal.CLOSED -> finish(nextDisconnect ?: when {
                     session.phase == CallPhase.RINGING -> DisconnectCause.MISSED
                     event.code in setOf(486, 600) -> DisconnectCause.BUSY

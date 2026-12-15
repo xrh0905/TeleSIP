@@ -105,9 +105,7 @@
     <string name="notifications_missing">状态通知不可见，仍可用此开关停止后台接听。</string>
     <string name="allow_notifications">允许通知</string>
     <string name="channel_hidden">后台服务的通知渠道已关闭，仍可用此开关停止后台接听。</string>
-    <string name="channel_disabled">后台服务的通知渠道已关闭</string>
     <string name="channel_settings">打开通知渠道设置</string>
-    <string name="manage_notifications">管理</string>
 
     <string name="permissions">权限</string>
     <string name="allow">允许</string>
@@ -122,7 +120,6 @@
     <string name="line_check">本机号码</string>
     <string name="read_access">仅用于查询 TeleSIP 系统线路是否已启用</string>
     <string name="notifications">通知</string>
-    <string name="alert_access">显示注册状态并提供停止待机入口</string>
     <string name="local_network">局域网</string>
     <string name="local_access">连接局域网内的 SIP 服务器和通话对端</string>
 
@@ -130,6 +127,17 @@
     <string name="server">SIP 服务器</string>
     <string name="server_example">sip.example.org</string>
     <string name="username">用户名或分机号</string>
+    <string name="display_name">SIP 显示名称（可选）</string>
+    <string name="display_name_hint">发送给服务商和被叫方的名称</string>
+    <string name="invalid_display_name">请使用不超过 128 个字符的单行名称</string>
+    <string name="line_name">本机线路名称（可选）</string>
+    <string name="line_name_hint">仅在这台设备上显示</string>
+    <string name="invalid_line_name">请使用不超过 40 个字符的单行名称</string>
+    <string name="line_description">线路简述（可选）</string>
+    <string name="line_description_hint">留空时沿用本机线路名称</string>
+    <string name="invalid_line_description">请使用不超过 80 个字符的单行简述</string>
+    <string name="line_incoming">来电</string>
+    <string name="line_ringing">正在振铃</string>
     <string name="password">密码</string>
     <string name="show_password">显示密码</string>
     <string name="hide_password">隐藏密码</string>

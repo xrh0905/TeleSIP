@@ -29,6 +29,11 @@ private const val ALIAS = "telesip.line.v1"
 class AccountStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("standby", Context.MODE_PRIVATE)
     val enabled get() = prefs.getBoolean("requested", false)
+    val doNotDisturb get() = prefs.getBoolean("doNotDisturb", false)
+
+    fun setDoNotDisturb(enabled: Boolean) {
+        check(prefs.edit().putBoolean("doNotDisturb", enabled).commit())
+    }
     val lastAction get() = prefs.getLong("changed", 0L)
     // The random handle is already public to Telecom. Keep a recovery copy so a user
     // can remove the managed line even if Android has invalidated the profile key.
@@ -68,7 +73,7 @@ class AccountStore(private val context: Context) {
         if (line == null) {
             context.store.edit { it.remove(key) }
             KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(ALIAS) }
-            prefs.edit().remove("handle").apply()
+            prefs.edit().remove("handle").remove("doNotDisturb").apply()
         } else {
             val plain = JSONObject(line.account.values()).put("id", line.id).toString().encodeToByteArray()
             val payload = try {

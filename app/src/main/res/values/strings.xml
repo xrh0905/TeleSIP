@@ -105,9 +105,7 @@
     <string name="notifications_missing">Status notifications are hidden. Use this switch to stop listening for calls.</string>
     <string name="allow_notifications">Allow notifications</string>
     <string name="channel_hidden">The background service notification is hidden. You can still stop receiving calls with this switch.</string>
-    <string name="channel_disabled">Notifications for the background service are off.</string>
     <string name="channel_settings">Open channel settings</string>
-    <string name="manage_notifications">Manage</string>
 
     <string name="permissions">Permissions</string>
     <string name="allow">Allow</string>
@@ -122,7 +120,6 @@
     <string name="line_check">Phone numbers</string>
     <string name="read_access">Checks whether the TeleSIP line is enabled in Android.</string>
     <string name="notifications">Notifications</string>
-    <string name="alert_access">Shows registration status and controls for incoming calls.</string>
     <string name="local_network">Local network</string>
     <string name="local_access">Connects to phone servers and audio devices on your local network.</string>
 
@@ -130,6 +127,17 @@
     <string name="server">SIP server</string>
     <string name="server_example">sip.example.org</string>
     <string name="username">Username or extension</string>
+    <string name="display_name">SIP display name (optional)</string>
+    <string name="display_name_hint">Name sent to your provider and callees</string>
+    <string name="invalid_display_name">Use up to 128 characters on one line.</string>
+    <string name="line_name">Local line name (optional)</string>
+    <string name="line_name_hint">Shown on this phone only</string>
+    <string name="invalid_line_name">Use up to 40 characters on one line.</string>
+    <string name="line_description">Line description (optional)</string>
+    <string name="line_description_hint">Defaults to the local line name</string>
+    <string name="invalid_line_description">Use up to 80 characters on one line.</string>
+    <string name="line_incoming">Incoming call</string>
+    <string name="line_ringing">Ringing</string>
     <string name="password">Password</string>
     <string name="show_password">Show password</string>
     <string name="hide_password">Hide password</string>

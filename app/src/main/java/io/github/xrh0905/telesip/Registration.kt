@@ -150,7 +150,7 @@ internal class Registration(private val owner: PhoneController, private val engi
                 return@launch
             }
             activeLink = network
-            val fields = account.values() - setOf("voicemail", "playRemoteTones") +
+            val fields = account.values() - setOf("voicemail", "playRemoteTones", "lineName", "shortDescription") +
                 mapOf("caFile" to (ca ?: ""), "network" to link)
             val arguments = fields.map { (key, value) -> "$key=$value" }.toTypedArray()
             val started = ca != null && runCatching {

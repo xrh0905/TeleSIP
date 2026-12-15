@@ -7,6 +7,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
+import android.telecom.Connection
+import android.telecom.TelecomManager
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -19,6 +21,7 @@ import io.github.xrh0905.telesip.platform.CallSource
 import io.github.xrh0905.telesip.platform.SimActivity
 import io.github.xrh0905.telesip.platform.SimMonitor
 import io.github.xrh0905.telesip.platform.readRecents
+import io.github.xrh0905.telesip.telecom.CallExtras
 import io.github.xrh0905.telesip.ui.MainActivity
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -132,15 +135,121 @@ class DeviceTest {
         assertNull(profile.validate())
         launch()
         val old = runBlocking { AccountStore(app).read() }
+        val enabled = state.line == LineStatus.ENABLED
         main { assertTrue(controller.save(profile)) }
         await("encrypted profile") {
             state.account == profile && runBlocking { AccountStore(app).read()?.account == profile }
         }
         val record = checkNotNull(runBlocking { AccountStore(app).read() })
         if (old != null) assertEquals(old.id, record.id)
+        if (enabled) assertEquals(LineStatus.ENABLED, state.line)
         // Shell script consumes only the random Android PhoneAccount identifier.
         File(app.filesDir, "test-handle").writeText(record.id)
         assertTrue(state.line in listOf(LineStatus.DISABLED, LineStatus.ENABLED))
+    }
+
+    private fun verifyLine() {
+        val line = checkNotNull(controller.line)
+        val profile = checkNotNull(state.account)
+        val tm = checkNotNull(app.getSystemService(TelecomManager::class.java))
+        val registered = checkNotNull(tm.getPhoneAccount(line.handle))
+        assertTrue(registered.isEnabled)
+        val expected = if (profile.lineName.isEmpty()) "TeleSIP" else "TeleSIP · " + profile.lineName
+        assertEquals(expected, registered.label.toString())
+        assertEquals(profile.shortDescription.ifBlank { profile.lineName.ifBlank { expected } },
+            registered.shortDescription.toString())
+        assertEquals(app.getColor(R.color.launcher_background), registered.highlightColor)
+        assertNotNull(registered.icon?.loadDrawable(app))
+    }
+
+    private fun verifyIncoming(id: String, test: String) {
+        main {
+            val c = checkNotNull(controller.calls.connection(id))
+            assertEquals(checkNotNull(controller.line).label, checkNotNull(c.extras).getString(CallExtras.LINE))
+            val hint = checkNotNull(c.statusHints)
+            assertNotNull(hint.icon)
+            assertTrue(hint.label.toString().contains(app.getString(R.string.line_incoming)))
+            if (test == "anonymous") {
+                assertEquals(TelecomManager.PRESENTATION_RESTRICTED, c.addressPresentation)
+                assertEquals(TelecomManager.PRESENTATION_RESTRICTED, c.callerDisplayNamePresentation)
+                assertNull(c.address)
+                assertNull(c.callerDisplayName)
+            } else {
+                assertEquals(TelecomManager.PRESENTATION_ALLOWED, c.addressPresentation)
+                assertEquals(if (test == "named") "4101" else "4104", c.address?.schemeSpecificPart)
+                if (test == "named") {
+                    assertEquals(TelecomManager.PRESENTATION_ALLOWED, c.callerDisplayNamePresentation)
+                    assertEquals("值班 \"Alice\"", c.callerDisplayName)
+                }
+            }
+        }
+    }
+
+    private fun verifyCodec(id: String, target: String) {
+        val expected = when (target) {
+            "9020", "9024" -> "PCMU"
+            "9021", "9028" -> "PCMA"
+            "9022", "9025", "9027" -> "Opus"
+            "9023", "9026" -> "G.722"
+            else -> error("Use a local codec fixture")
+        }
+        val android = when (expected) {
+            "PCMU" -> Connection.AUDIO_CODEC_G711U
+            "PCMA" -> Connection.AUDIO_CODEC_G711A
+            "G.722" -> Connection.AUDIO_CODEC_G722
+            else -> null
+        }
+        await("measured codec") { ("quality" to id) in events }
+        main {
+            val c = checkNotNull(controller.calls.connection(id))
+            val extras = checkNotNull(c.extras)
+            assertTrue(c.callerDisplayName.isNullOrEmpty())
+            assertEquals("TeleSIP · Studio", extras.getString(CallExtras.LINE))
+            assertEquals(expected, extras.getString(CallExtras.CODEC))
+            assertTrue(c.statusHints?.label.toString().contains(expected))
+            assertNotNull(c.statusHints?.icon)
+            assertFalse(extras.containsKey(CallExtras.SRTP))
+            assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ))
+            assertFalse(extras.containsKey(Connection.EXTRA_SIP_INVITE))
+            if (android == null) {
+                assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC))
+                assertFalse(extras.containsKey(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS))
+            } else {
+                assertEquals(android, extras.getInt(Connection.EXTRA_AUDIO_CODEC))
+                assertEquals(64f, extras.getFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS), 0f)
+            }
+            assertEquals(when (expected) {
+                "G.722" -> 16000
+                "Opus" -> 48000
+                else -> 8000
+            }, extras.getInt(CallExtras.SAMPLE_RATE_HZ))
+        }
+    }
+
+    private fun verifyStandbyActions() {
+        val notifications = checkNotNull(app.getSystemService(NotificationManager::class.java))
+        fun action(label: Int): android.app.PendingIntent? {
+            val standby = notifications.activeNotifications.firstOrNull { it.id == 701 }?.notification ?: return null
+            assertEquals(STANDBY_CHANNEL, standby.channelId)
+            return standby.actions?.singleOrNull { it.title == app.getString(label) }?.actionIntent
+        }
+        await("DND on action", 25) { action(R.string.runtime_dnd_on) != null }
+        val enable = checkNotNull(action(R.string.runtime_dnd_on))
+        enable.send()
+        await("DND without unregistering") { state.doNotDisturb && action(R.string.runtime_dnd_off) != null }
+        assertTrue(AccountStore(app).doNotDisturb)
+        enable.send()
+        SystemClock.sleep(300)
+        assertTrue(state.doNotDisturb)
+        checkNotNull(action(R.string.runtime_dnd_off)).send()
+        await("DND off") { !state.doNotDisturb && action(R.string.runtime_dnd_on) != null }
+        assertEquals(RegistrationState.REGISTERED, state.registration)
+        assertEquals(1, expiry.size)
+        main { controller.setStandby(false) }
+        await("listener stopped") { !state.running && !state.standby }
+        enable.send()
+        SystemClock.sleep(1000)
+        assertFalse(state.running || state.standby || state.doNotDisturb)
     }
 
     private fun shell(command: String) {
@@ -201,6 +310,13 @@ class DeviceTest {
     private fun verifyHandover(id: String, scenario: String, target: String) {
         val heldPeer = scenario == "heldHandover"
         assertAudio(id)
+        if (state.account?.encryption == "srtp-mand") {
+            var confirmed = false
+            await("authenticated SRTP metadata") {
+                main { confirmed = controller.calls.connection(id)?.extras?.getBoolean(CallExtras.SRTP) == true }
+                confirmed
+            }
+        }
         if (scenario == "rapidHandover") {
             switchToMobile()
             await("first unanswered re-INVITE") { "recovery" to id in events }
@@ -237,6 +353,10 @@ class DeviceTest {
                 main {
                     val hint = controller.calls.connection(id)?.statusHints?.label
                     assertEquals(app.getString(R.string.media_reconnecting), hint)
+                    val extras = checkNotNull(controller.calls.connection(id)?.extras)
+                    assertTrue(extras.getBoolean(CallExtras.RECONNECTING))
+                    assertFalse(extras.containsKey(CallExtras.CODEC))
+                    assertFalse(extras.containsKey(CallExtras.SRTP))
                 }
                 assertEquals(1, state.calls)
                 enableWifi()
@@ -259,7 +379,13 @@ class DeviceTest {
         assertEquals(LineStatus.ENABLED, state.line)
         val test = args.getString("scenario", "register")
         val handover = test in setOf("handover", "heldHandover", "rapidHandover")
+        val inbound = test in setOf("incoming", "decline", "locked", "recoveryIncoming", "quiet", "named", "anonymous")
         try {
+            if (test in setOf("codec", "quiet", "named", "anonymous", "actions")) verifyLine()
+            if (test == "quiet" || test == "codec" && target == "9020") {
+                main { controller.setDoNotDisturb(true) }
+                assertTrue(state.doNotDisturb)
+            }
             if (handover) {
                 shell("svc data enable")
                 enableWifi()
@@ -284,6 +410,10 @@ class DeviceTest {
                 assertTrue(expiry.isEmpty())
             }
             await("registration", 45) { state.registration == RegistrationState.REGISTERED }
+            if (test == "actions") {
+                verifyStandbyActions()
+                return
+            }
             if (test == "retryAfter") return
             if (test == "restart") {
                 repeat(3) {
@@ -364,10 +494,23 @@ class DeviceTest {
                 Log.i("TeleSIP.Test", "MWI state known=" + (state.voicemail.waiting != null))
                 return
             }
-            if (test in setOf("incoming", "decline", "locked", "recoveryIncoming")) {
+            if (test == "quiet") {
+                await("first incoming request") { events.any { it.first == "incoming" } }
+                await("automatic rejection") { closed.isNotEmpty() }
+                assertEquals(0, state.calls)
+                assertFalse(events.any { it.first == "telecomCreate" })
+                assertTrue(state.running && state.standby && state.doNotDisturb)
+                assertEquals(RegistrationState.REGISTERED, state.registration)
+                main { controller.setDoNotDisturb(false) }
+            }
+            val alreadyClosed = closed.size
+            if (inbound) {
                 if (test == "locked") shell("input keyevent KEYCODE_SLEEP")
                 await("arrival", 120) { events.any { it.first == "incoming" } && state.calls > 0 }
                 SystemClock.sleep(2000)
+                if (test == "named" || test == "quiet" || test == "anonymous") {
+                    verifyIncoming(events.last { it.first == "incoming" }.second, test)
+                }
                 if (test == "decline") {
                     shell("input keyevent KEYCODE_ENDCALL")
                     await("declined") { state.calls == 0 }
@@ -389,10 +532,17 @@ class DeviceTest {
                 assertFalse(events.any { it.first == "established" })
                 return
             }
-            await("established", 55) { events.any { it.first == "established" } || closed.isNotEmpty() }
+            await("established", 55) { events.any { it.first == "established" } || closed.size > alreadyClosed }
             assertTrue("Call ended before answer: $closed", events.any { it.first == "established" })
             val id = events.first { it.first == "established" }.second
             await("media", 15) { events.any { it.first == "mediaReady" && it.second == id } }
+            if (test == "codec") {
+                verifyCodec(id, target)
+                if (target == "9020") {
+                    main { controller.setDoNotDisturb(false); controller.setDoNotDisturb(true) }
+                    assertTrue(state.doNotDisturb && state.calls == 1 && state.running)
+                }
+            }
             if (handover) {
                 verifyHandover(id, test, target)
                 return
@@ -420,6 +570,12 @@ class DeviceTest {
                 val report = checkNotNull(metrics)
                 assertEquals("PCMU", report.codec)
                 assertEquals(8000, report.clockRateHz)
+                main {
+                    val extras = checkNotNull(controller.calls.connection(id)?.extras)
+                    assertEquals(1250, extras.getInt(CallExtras.TX_LOSS_BP))
+                    assertEquals(5, extras.getInt(CallExtras.TX_JITTER_MS))
+                    assertTrue(extras.containsKey(CallExtras.RTT_MS))
+                }
                 assertTrue("Expected simulated packet loss", (report.receiveLoss ?: -1) in 250..1000)
                 val notices = checkNotNull(app.getSystemService(NotificationManager::class.java))
                 var active: Notification? = null
@@ -434,6 +590,12 @@ class DeviceTest {
                 assertTrue(detail.contains(loss))
                 assertFalse(detail.contains(target))
                 assertNotNull(notification.publicVersion)
+                assertNotEquals(CALL_CHANNEL, STANDBY_CHANNEL)
+                assertEquals(CALL_CHANNEL, notification.channelId)
+                assertEquals(CALL_CHANNEL, notification.publicVersion.channelId)
+                await("independent standby channel") {
+                    notices.activeNotifications.any { it.id == 701 && it.notification.channelId == STANDBY_CHANNEL }
+                }
                 assertNull(notification.publicVersion.extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
                 Log.i("TeleSIP.Test", "Matched RTCP feedback, received loss and private notification")
             }
@@ -462,6 +624,11 @@ class DeviceTest {
             if (test in setOf("two", "swap")) {
                 main { checkNotNull(controller.calls.connection(id)).onHold() }
                 await("hold") { "held" to id in events }
+                main {
+                    val c = checkNotNull(controller.calls.connection(id))
+                    assertTrue(c.statusHints?.label.toString().contains(app.getString(R.string.media_held)))
+                    assertFalse(checkNotNull(c.extras).containsKey(CallExtras.CODEC))
+                }
                 main { assertTrue(controller.dial(target)) }
                 await("second dialog") { events.count { it.first == "established" } == 2 }
                 val second = events.last { it.first == "established" }.second
@@ -530,6 +697,10 @@ class DeviceTest {
             }
             SystemClock.sleep(4000)
             val counts = counters(id)
+            if (test == "audio") main {
+                val info = controller.calls.details(false).single()
+                Log.i("TeleSIP.Test", "Codec=" + info.quality?.codec + " SRTP=" + info.srtp)
+            }
             assertTrue("RTP in both directions", counts.size >= 2 && counts[0] > 0 && counts[1] > 0)
             if (test == "audio" || test == "echo") assertTrue("Non-silent decoded frames", counts.last() > 0)
             if (test == "echo") assertTrue("Encoded non-silent frames", counts[4] > 0)
@@ -550,7 +721,10 @@ class DeviceTest {
             }
             if (test == "locked") shell("input keyevent KEYCODE_WAKEUP")
             if (state.calls > 0) shell("input keyevent KEYCODE_ENDCALL")
-            main { controller.setStandby(false) }
+            main {
+                if (test == "codec" || test == "quiet" || test == "actions") controller.setDoNotDisturb(false)
+                controller.setStandby(false)
+            }
             await("shutdown") { !state.running && state.calls == 0 }
             if (events.any { it.first == "ready" }) await("native release") {
                 events.count { it.first == "stopped" } >= events.count { it.first == "ready" }

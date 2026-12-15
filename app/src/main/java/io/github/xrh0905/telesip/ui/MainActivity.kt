@@ -42,7 +42,6 @@ import androidx.lifecycle.viewModelScope
 import io.github.xrh0905.telesip.LineStatus
 import io.github.xrh0905.telesip.PhoneState
 import io.github.xrh0905.telesip.R
-import io.github.xrh0905.telesip.STANDBY_CHANNEL
 import io.github.xrh0905.telesip.TeleSipApp
 import io.github.xrh0905.telesip.core.Account
 import io.github.xrh0905.telesip.core.historyNumber
@@ -69,7 +68,7 @@ internal class UiSession : ViewModel() {
     var review by mutableStateOf<Request.Dial?>(null)
     var denied by mutableStateOf<Access?>(null)
     var granted by mutableStateOf(emptySet<Access>())
-    var channelBlocked by mutableStateOf(false)
+    var blockedChannels by mutableStateOf(emptySet<String>())
     var requesting: Request? = null
     var askedForAlerts = false
 
@@ -235,7 +234,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshAccess() {
         ui.granted = Access.granted(this)
-        ui.channelBlocked = Access.standbyChannelBlocked(this)
+        ui.blockedChannels = Access.blockedChannels(this)
     }
 
     private fun acceptIntent(intent: Intent) {
@@ -292,10 +291,10 @@ class MainActivity : ComponentActivity() {
             .onFailure { message(R.string.no_app_settings) }
     }
 
-    private fun openChannelSettings() {
+    private fun openChannelSettings(channel: String) {
         val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            .putExtra(Settings.EXTRA_CHANNEL_ID, STANDBY_CHANNEL)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
         runCatching { startActivity(intent) }.onFailure { openPermissions() }
     }
 
@@ -332,6 +331,7 @@ class MainActivity : ComponentActivity() {
                         Page.HOME -> Dialer(
                             state = state,
                             input = ui.dial,
+                            onDoNotDisturb = { controller.setDoNotDisturb(it) },
                             onRecents = { ui.page = Page.RECENTS },
                             onSettings = { ui.page = Page.SETTINGS },
                             onAddAccount = { ui.edit(null) },
@@ -360,7 +360,8 @@ class MainActivity : ComponentActivity() {
                         Page.SETTINGS -> SettingsPage(
                             state = state,
                             access = ui.granted,
-                            channelBlocked = ui.channelBlocked,
+                            blockedChannels = ui.blockedChannels,
+                            onDoNotDisturb = { controller.setDoNotDisturb(it) },
                             onChannelSettings = ::openChannelSettings,
                             onBack = { ui.back(state.account) },
                             onAccount = { ui.edit(state.account) },

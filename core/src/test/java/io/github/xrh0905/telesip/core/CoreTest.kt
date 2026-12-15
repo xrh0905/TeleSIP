@@ -109,6 +109,31 @@ class CoreTest {
         assertEquals("[::1]:5061", cfg.copy(server = "::1").authority)
     }
 
+    @Test fun profileLabelsAreIndependentAndBackwardCompatible() {
+        val fields = account.values() - setOf("displayName", "lineName", "shortDescription")
+        assertEquals(account, Account.from(fields))
+        val cfg = account.copy(displayName = "值班 \"A\" \\ Team", lineName = "北楼", shortDescription = "总机")
+        assertNull(cfg.validate())
+        assertEquals(cfg, Account.from(cfg.values()))
+        assertFalse(cfg.toString().contains(cfg.lineName))
+        assertEquals("displayName", cfg.copy(displayName = "Desk\r\nName").validate())
+        assertEquals("displayName", cfg.copy(displayName = "desk\u2028next").validate())
+        assertEquals("displayName", cfg.copy(displayName = "a\ud800").validate())
+        assertNull(cfg.copy(displayName = "📞".repeat(128)).validate())
+        assertEquals("displayName", cfg.copy(displayName = "a".repeat(129)).validate())
+        assertEquals("lineName", cfg.copy(lineName = "a".repeat(41)).validate())
+        assertEquals("shortDescription", cfg.copy(shortDescription = "a".repeat(81)).validate())
+        assertEquals("lineName", cfg.copy(lineName = "\u202eDesk").validate())
+        assertEquals("shortDescription", cfg.copy(shortDescription = "\tDesk").validate())
+    }
+
+    @Test fun untrustedCallerLabelsAreSingleLineAndBounded() {
+        assertNull(callerLabel("\n \u200b\u2066"))
+        assertEquals("Sales 2", callerLabel(" \u202eSales \n\t\u200e2 "))
+        assertEquals("值班 \"Alice\"", callerLabel("值班 \"Alice\""))
+        assertEquals("📞".repeat(80), callerLabel("📞".repeat(81)))
+    }
+
     @Test fun mwiRobustness() {
         assertEquals(VoicemailState(true, 3), VoicemailState.parse("Messages-Waiting: YES\r\nVoice-Message:  3 / 1 (0/0)\r\n"))
         assertEquals(VoicemailState(true), VoicemailState.parse("messages-waiting: yes"))

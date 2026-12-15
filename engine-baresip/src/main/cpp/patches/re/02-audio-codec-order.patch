@@ -1,0 +1,150 @@
+diff --git a/include/re_sdp.h b/include/re_sdp.h
+--- a/include/re_sdp.h
++++ b/include/re_sdp.h
+@@ -92,6 +92,7 @@
+ void sdp_media_set_encode_handler(struct sdp_media *m, sdp_media_enc_h *ench,
+ 				  void *arg);
+ void sdp_media_set_fmt_ignore(struct sdp_media *m, bool fmt_ignore);
++void sdp_media_prefer_local_audio(struct sdp_media *m);
+ bool sdp_media_disabled(struct sdp_media *m);
+ void sdp_media_set_disabled(struct sdp_media *m, bool disabled);
+ void sdp_media_set_lport(struct sdp_media *m, uint16_t port);
+diff --git a/src/sdp/sdp.h b/src/sdp/sdp.h
+--- a/src/sdp/sdp.h
++++ b/src/sdp/sdp.h
+@@ -46,6 +46,7 @@
+ 	enum sdp_dir ldir;
+ 	enum sdp_dir rdir;
+ 	bool fmt_ignore;
++	bool prefer_local_audio;
+ 	bool disabled;
+ 	int dynpt;
+ };
+diff --git a/src/sdp/media.c b/src/sdp/media.c
+--- a/src/sdp/media.c
++++ b/src/sdp/media.c
+@@ -250,16 +250,57 @@
+ }
+ 
+ 
+-/**
+- * Align the locate/remote formats of an SDP Media line
++/* Opt in per media stream. Keep the local list in account order across
++ * incoming offers, including the subsequent hold/resume offers we send. */
++void sdp_media_prefer_local_audio(struct sdp_media *m)
++{
++	if (m && !str_casecmp(m->name, "audio"))
++		m->prefer_local_audio = true;
++}
++
++
++/* An offer may have reused an unselected dynamic PT for another format.
++ * Only move a colliding PT, and keep it in range even if 127 was offered. */
++static void avoid_pt_collision(struct sdp_media *m, struct sdp_format *fmt)
++{
++	struct le *le;
++
++	if (fmt->pt < RTP_DYNPT_START)
++		return;
++
++	LIST_FOREACH(&m->lfmtl, le) {
++		const struct sdp_format *other = le->data;
++		if (other->sup && other->pt == fmt->pt)
++			break;
++	}
++	if (!le)
++		return;
++
++	for (int pt = RTP_DYNPT_START; pt <= RTP_DYNPT_END; ++pt) {
++		char *id;
++		if (sdp_media_lformat(m, pt))
++			continue;
++		if (re_sdprintf(&id, "%i", pt))
++			return;
++		mem_deref(fmt->id);
++		fmt->id = id;
++		fmt->pt = pt;
++		return;
++	}
++}
++
++
++/**
++ * Align the local/remote formats of an SDP Media line
+  *
+  * @param m     SDP Media line
+  * @param offer True if SDP Offer, False if SDP Answer
+  */
+ void sdp_media_align_formats(struct sdp_media *m, bool offer)
+ {
+-	struct sdp_format *rfmt, *lfmt = NULL;
++	struct sdp_format *rfmt, *lfmt = NULL, *preferred = NULL;
+ 	struct le *rle, *lle;
++	size_t best = 0;
+ 	int pt_offer = RTP_DYNPT_START;
+ 
+ 	if (!m || m->disabled || !sa_port(&m->raddr) || m->fmt_ignore)
+@@ -276,10 +317,11 @@
+ 	rle = m->rfmtl.tail;
+ 
+ 	while (rle) {
++		size_t rank = 0;
+ 		rfmt = rle->data;
+ 		rle = rle->prev;
+ 
+-		for (lle=m->lfmtl.head; lle; lle=lle->next) {
++		for (lle=m->lfmtl.head; lle; lle=lle->next, ++rank) {
+ 
+ 			lfmt = lle->data;
+ 
+@@ -309,6 +351,14 @@
+ 			rfmt->data = lfmt->data;
+ 
+ 		rfmt->ref = lfmt->ref;
++
++		/* A codec has an encoder in data; telephone-event does not.
++		 * Traversal is backwards, so ties keep the peer's first PT. */
++		if (m->prefer_local_audio && lfmt->data &&
++		    (!preferred || rank <= best)) {
++			best = rank;
++			preferred = rfmt;
++		}
+ 
+ 		/* Use payload type from offer - RFC3264 - 6.1 */
+ 		if (offer) {
+@@ -316,6 +366,9 @@
+ 			lfmt->id = mem_ref(rfmt->id);
+ 			lfmt->pt = atoi(lfmt->id ? lfmt->id : "");
+ 
++			if (m->prefer_local_audio)
++				continue;
++
+ 			list_unlink(&lfmt->le);
+ 			list_prepend(&m->lfmtl, &lfmt->le, lfmt);
+ 			if (lfmt->pt > pt_offer)
+@@ -323,6 +376,14 @@
+ 		}
+ 	}
+ 
++	/* All sender paths read the first supported remote format.
++	 * Promote one mutually supported codec; preserve all other formats,
++	 * their relative order, negotiated parameters and RTP mappings. */
++	if (preferred && m->rfmtl.head != &preferred->le) {
++		list_unlink(&preferred->le);
++		list_prepend(&m->rfmtl, &preferred->le, preferred);
++	}
++
+ 	/* Recalculate pt and reorder unsupported codecs */
+ 	if (offer) {
+ 		for (lle = m->lfmtl.tail; lle;) {
+@@ -332,6 +393,10 @@
+ 			lle = lle->prev;
+ 
+ 			if (lfmt && !lfmt->sup) {
++				if (m->prefer_local_audio) {
++					avoid_pt_collision(m, lfmt);
++					continue;
++				}
+ 				if (lfmt->pt >= RTP_DYNPT_START) {
+ 					mem_deref(lfmt->id);
+ 					lfmt->pt = ++pt_offer;

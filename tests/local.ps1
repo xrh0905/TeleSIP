@@ -5,7 +5,8 @@ param(
     [string]$Sdk = $env:ANDROID_HOME,
     [switch]$SkipBuild,
     [switch]$Mirror,
-    [switch]$Extended
+    [switch]$Extended,
+    [switch]$MetadataOnly
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -35,8 +36,40 @@ try {
             Write-Host "Running $Scenario"
             & ./tests/device.ps1 -Sdk $Sdk -Serial $Serial -Install:$Install -Provision:$Provision -Account $account -Scenario $Scenario -Destination $Destination
         }
+        function Test-LineMetadata {
+            $account = @{server='10.0.2.2';username='lab';port='15088';transport='udp';lineName='Studio';codecs='PCMU'}
+            Invoke-LocalCase actions -Provision
+            foreach ($user in 'quiet','named','anonymous') {
+                $account.username = $user
+                $account.shortDescription = 'Reception'
+                Invoke-LocalCase $user -Provision
+                if (!(Select-String -Path $out -Pattern "^PASS $user answered$" -Quiet)) { throw "Missing answer for $user" }
+            }
+            if (!(Select-String -Path $out -Pattern '^PASS quiet 486$' -Quiet)) { throw 'Missing busy response for Do Not Disturb.' }
+            $account.username = 'lab'
+            $orders = @(
+                'PCMU,PCMA,opus,G722', 'PCMA,G722,PCMU,opus', 'opus,PCMU,G722', 'G722,opus,PCMA',
+                'opus,G722,PCMA,PCMU', 'opus', 'G722', 'opus,G722,PCMA,PCMU', 'PCMA,G722,PCMU,opus'
+            )
+            for ($n = 0; $n -lt $orders.Count; ++$n) {
+                $destination = [string](9020 + $n)
+                $account.displayName = if ($n -le 3) { '测试 Alice' } elseif ($n -eq 5) { '值班 "A" \ Team' } else { '' }
+                $account.codecs = $orders[$n]
+                $expected = if ($n -eq 4) { 'PCMU' } else { $account.codecs.Split(',')[0] }
+                Write-Host "Checking SDP and RTP for $destination"
+                Invoke-LocalCase codec $destination -Provision
+                if (!(Select-String -Path $out -Pattern "^PASS INVITE $destination $expected$" -Quiet) -or
+                    (Select-String -Path $out -Pattern '^FAIL INVITE ' -Quiet)) { throw "Offer or media failed for $destination." }
+            }
+        }
         Invoke-LocalCase smoke -Install -Provision
-        $suite = & $adb -s $Serial shell am instrument -w -e class io.github.xrh0905.telesip.ui.DialerTest io.github.xrh0905.telesip.test/androidx.test.runner.AndroidJUnitRunner
+        if ($MetadataOnly) {
+            Test-LineMetadata
+            Write-Host 'Line metadata, caller privacy, Do Not Disturb and codec cases passed.'
+            return
+        }
+        $ui = 'io.github.xrh0905.telesip.ui.DialerTest,io.github.xrh0905.telesip.ui.DialFormatterTest'
+        $suite = & $adb -s $Serial shell am instrument -w -e class $ui io.github.xrh0905.telesip.test/androidx.test.runner.AndroidJUnitRunner
         $suite | Set-Content "$path/ui.log"
         if (!($suite -match 'OK \([0-9]+ tests\)')) { throw "UI tests failed. See $path/ui.log" }
         Invoke-LocalCase mwi
@@ -119,6 +152,7 @@ try {
             Invoke-LocalCase bye -Provision
             & ./tests/tls.ps1 -Serial $Serial -Sdk $Sdk -VerifyException
             & ./tests/secure.ps1 -Serial $Serial -Sdk $Sdk
+            Test-LineMetadata
             $account.transport = 'udp'
             $account.mwi = 'true'
             Invoke-LocalCase smoke -Provision

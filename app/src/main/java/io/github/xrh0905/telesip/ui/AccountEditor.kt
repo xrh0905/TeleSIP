@@ -61,6 +61,9 @@ private fun panelFor(field: String): Panel = when (field) {
 private fun Account.normalized() = copy(
     server = server.trim(),
     username = username.trim(),
+    displayName = displayName.trim(),
+    lineName = lineName.trim(),
+    shortDescription = shortDescription.trim(),
     authId = authId.trim(),
     port = port.trim(),
     ignoreTlsErrors = transport == "tls" && ignoreTlsErrors,
@@ -156,6 +159,18 @@ internal fun AccountEditor(
                         change(account.copy(username = it))
                     }
                     Password(R.string.password, credentials.sip, error == "password")
+                    Field(R.string.display_name, account.displayName, "displayName", error,
+                        hint = R.string.display_name_hint) {
+                        change(account.copy(displayName = it))
+                    }
+                    Field(R.string.line_name, account.lineName, "lineName", error,
+                        hint = R.string.line_name_hint) {
+                        change(account.copy(lineName = it))
+                    }
+                    Field(R.string.line_description, account.shortDescription, "shortDescription", error,
+                        hint = R.string.line_description_hint) {
+                        change(account.copy(shortDescription = it))
+                    }
                     Field(R.string.port, account.port, "port", error, number = true, hint = R.string.auto) {
                         change(account.copy(port = it))
                     }
@@ -334,6 +349,9 @@ private fun Field(
                     when (field) {
                         "server" -> R.string.invalid_host
                         "username", "mwiTarget" -> R.string.invalid_user
+                        "displayName" -> R.string.invalid_display_name
+                        "lineName" -> R.string.invalid_line_name
+                        "shortDescription" -> R.string.invalid_line_description
                         "port" -> R.string.invalid_port
                         "proxy", "route" -> R.string.invalid_route
                         "stunServer" -> R.string.invalid_stun
@@ -348,6 +366,7 @@ private fun Field(
             autoCorrectEnabled = false,
             keyboardType = when {
                 number -> KeyboardType.Number
+                field == "displayName" || field == "lineName" || field == "shortDescription" -> KeyboardType.Text
                 else -> KeyboardType.Uri
             },
             imeAction = if (field == "voicemail") ImeAction.Done else ImeAction.Next,

@@ -99,7 +99,8 @@ internal fun Prompts(
                 yes = { onPostDial(wait.key, true) },
                 no = { onPostDial(wait.key, false) },
             ) {
-                Text(stringResource(R.string.wait_message, wait.value))
+                val display = rememberDialFormatter()?.format(wait.value) ?: wait.value
+                Text(stringResource(R.string.wait_message, display))
             }
         }
         denied != null -> Question(
@@ -134,7 +135,8 @@ internal fun Prompts(
                 yes = { ui.review = null; onConfirmCall(review) },
                 no = { ui.review = null },
             ) {
-                Text(target.main, style = MaterialTheme.typography.titleLarge)
+                val display = rememberDialFormatter()?.format(target.main) ?: target.main
+                Text(display, style = MaterialTheme.typography.titleLarge)
                 state.account?.let {
                     Text(stringResource(R.string.via, "${it.username}@${it.server}"))
                 }
@@ -148,6 +150,7 @@ internal fun Prompts(
             onDismissRequest = { ui.pickNumbers = emptyList() },
             title = { Text(stringResource(R.string.choose_number)) },
             text = {
+                val formatter = rememberDialFormatter()
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     ui.pickNumbers.forEach { original ->
                         val target = parseDial(original)
@@ -157,7 +160,7 @@ internal fun Prompts(
                                 ui.pickNumbers = emptyList()
                             }.padding(vertical = 14.dp),
                         ) {
-                            Text(target.main, style = MaterialTheme.typography.titleMedium)
+                            Text(formatter?.format(target.main) ?: target.main, style = MaterialTheme.typography.titleMedium)
                             if (target.postDial.isNotEmpty()) {
                                 Text(stringResource(R.string.post_dial), color = MaterialTheme.colorScheme.tertiary)
                             }
