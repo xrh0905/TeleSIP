@@ -194,7 +194,6 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         private var muted = false
         private var quality: VoiceQuality? = null
         private var srtp = false
-        private var ringing = false
         private var mediaTimeout = false
         private val recovery = MediaRecovery(
             this@CallManager,
@@ -246,24 +245,15 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             val c = connection ?: return
             if (session.terminal) return
             val recovering = session.recovering && session.monitorMedia
-            val status = when {
-                recovering -> R.string.media_reconnecting
-                session.localHold -> R.string.media_held
-                session.remoteHold -> R.string.media_remote_hold
-                session.phase == CallPhase.RINGING -> R.string.line_incoming
-                session.phase == CallPhase.ANSWERING -> R.string.media_answer
-                session.phase == CallPhase.EARLY_MEDIA -> R.string.media_early
-                session.phase == CallPhase.ACTIVE -> R.string.media_active
-                ringing -> R.string.line_ringing
-                else -> R.string.media_dial
+            // PhoneAccount owns line identity. Status hints hold only a distinct short
+            // state; setup and active phases clear them so the dialer falls back to the line.
+            val hint = when {
+                recovering -> app.getString(R.string.media_reconnecting)
+                session.localHold -> app.getString(R.string.media_held)
+                session.remoteHold -> app.getString(R.string.media_remote_hold)
+                else -> null
             }
             val info = quality.takeIf { session.monitorMedia && !recovering }
-            val hint = when {
-                recovering -> app.getString(status)
-                info?.codec != null -> listOfNotNull(owner.line?.label, info.codec, "SRTP".takeIf { srtp })
-                    .joinToString(" · ")
-                else -> listOfNotNull(owner.line?.label, app.getString(status)).joinToString(" · ")
-            }
             c.updateInfo(hint, recovering, info, info != null && srtp)
         }
 
@@ -427,7 +417,6 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             if (session.terminal && event.signal != Signal.CLOSED) return
             when (event.signal) {
                 Signal.RINGING -> {
-                    ringing = true
                     connection?.setRingbackRequested(true)
                     refreshStatus()
                 }

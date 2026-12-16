@@ -22,7 +22,10 @@ function Wait-LabState([scriptblock]$Ready, [string]$Label, [int]$Seconds=60) {
 }
 function Read-LabScreen {
     Invoke-LabDevice shell uiautomator dump $dump | Out-Null
-    [xml](Invoke-LabDevice shell cat $dump)
+    # Pull the XML so Windows console encoding cannot corrupt non-ASCII UI text.
+    $local = Join-Path ([IO.Path]::GetTempPath()) "telesip-lifecycle-$Serial.xml"
+    Invoke-LabDevice pull $dump $local | Out-Null
+    [xml][IO.File]::ReadAllText($local, [Text.Encoding]::UTF8)
 }
 function Select-LabItem([string]$Name, [switch]$Tap) {
     $deadline = (Get-Date).AddSeconds(30)

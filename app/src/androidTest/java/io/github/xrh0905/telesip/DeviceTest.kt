@@ -44,6 +44,7 @@ class DeviceTest {
     private val state get() = controller.state.value
     private val events = CopyOnWriteArrayList<Pair<String, String>>()
     private val statistics = CopyOnWriteArrayList<List<Long>>()
+    private val audioDiag = CopyOnWriteArrayList<String>()
     private val byeResults = CopyOnWriteArrayList<Int>()
     private val closed = CopyOnWriteArrayList<Int>()
     private val failures = CopyOnWriteArrayList<Int>()
@@ -77,6 +78,7 @@ class DeviceTest {
                 }
                 if (name == "failed") failures += code
                 if (name == "stats") statistics.add(counters.split(',').mapNotNull { it.toLongOrNull() })
+                if (name == "audioDebug") audioDiag += counters
                 Log.i("TeleSIP.Test", "event=$name code=$code counters=$counters")
             }
         }
@@ -206,9 +208,7 @@ class DeviceTest {
         main {
             val c = checkNotNull(controller.calls.connection(id))
             assertEquals(checkNotNull(controller.line).label, checkNotNull(c.extras).getString(CallExtras.LINE))
-            val hint = checkNotNull(c.statusHints)
-            assertNotNull(hint.icon)
-            assertTrue(hint.label.toString().contains(app.getString(R.string.line_incoming)))
+            assertNull("Line identity belongs to PhoneAccount, not a ringing hint", c.statusHints)
             if (test == "anonymous") {
                 assertEquals(TelecomManager.PRESENTATION_RESTRICTED, c.addressPresentation)
                 assertEquals(TelecomManager.PRESENTATION_RESTRICTED, c.callerDisplayNamePresentation)
@@ -255,8 +255,7 @@ class DeviceTest {
             assertTrue(c.callerDisplayName.isNullOrEmpty())
             assertEquals("TeleSIP · Studio", extras.getString(CallExtras.LINE))
             assertEquals(expected, extras.getString(CallExtras.CODEC))
-            assertTrue(c.statusHints?.label.toString().contains(expected))
-            assertNotNull(c.statusHints?.icon)
+            assertNull("Line identity and codec stay out of StatusHints", c.statusHints)
             assertFalse(extras.containsKey(CallExtras.SRTP))
             assertEquals(hd, c.connectionProperties and Connection.PROPERTY_HIGH_DEF_AUDIO != 0)
             assertEquals(0, c.connectionCapabilities and (Connection.CAPABILITY_MERGE_CONFERENCE or
@@ -618,6 +617,11 @@ class DeviceTest {
                 assertTrue(target.isNotBlank())
                 main { assertTrue(controller.dial(target)) }
             }
+            if (test == "early") {
+                await("early media") { events.any { it.first == "progress" } }
+                val early = events.first { it.first == "progress" }.second
+                main { assertNull("Setup phases leave StatusHints to the dialer", controller.calls.connection(early)?.statusHints) }
+            }
             if (test == "cancel" || test == "busy") {
                 if (test == "cancel") {
                     await("ringing") { events.any { it.first == "ringing" } }
@@ -634,6 +638,31 @@ class DeviceTest {
             await("media", 15) { events.any { it.first == "mediaReady" && it.second == id } }
             if (test == "codec") {
                 verifyCodec(id, target)
+                if (target in setOf("9024", "9025", "9026")) {
+                    var text: String
+                    var attempts = 0
+                    while (true) {
+                        val before = audioDiag.size
+                        main { assertTrue(controller.send(SipCommand.Diag(id))) }
+                        await("audio diagnostic") { audioDiag.size > before }
+                        text = audioDiag.last()
+                        if (Regex("""aubuf: wish_sz=(\d+)""").findAll(text).count() == 2) break
+                        check(++attempts < 10) { "Receive buffer did not start: $text" }
+                        SystemClock.sleep(300)
+                    }
+                    val sizes = Regex("""aubuf: wish_sz=(\d+)""").findAll(text).map { it.groupValues[1].toInt() }.toList()
+                    val (codec, rx) = when (target) {
+                        "9024" -> "PCMU 8000Hz/1ch" to 960
+                        "9026" -> "G722 16000Hz/1ch" to 1920
+                        else -> "opus 48000Hz/1ch" to 5760
+                    }
+                    assertEquals("60 ms receive buffer at the negotiated rate", rx, sizes[1])
+                    assertTrue("Unexpected negotiated encoder", text.contains("encode: $codec"))
+                    val before = audioDiag.size
+                    SystemClock.sleep(1000)
+                    main { assertTrue(controller.send(SipCommand.Diag(id))) }
+                    await("second audio diagnostic") { audioDiag.size > before }
+                }
                 if (target == "9030") verifyHdHold(id)
                 if (target == "9020") {
                     main { controller.setDoNotDisturb(false); controller.setDoNotDisturb(true) }
@@ -723,8 +752,9 @@ class DeviceTest {
                 await("hold") { "held" to id in events }
                 main {
                     val c = checkNotNull(controller.calls.connection(id))
-                    assertTrue(c.statusHints?.label.toString().contains(app.getString(R.string.media_held)))
+                    assertEquals(app.getString(R.string.media_held), c.statusHints?.label?.toString())
                     assertFalse(checkNotNull(c.extras).containsKey(CallExtras.CODEC))
+                    assertNull("Short status uses no alternate line icon", c.statusHints?.icon)
                 }
                 main { assertTrue(controller.dial(target)) }
                 await("second dialog") { events.count { it.first == "established" } == 2 }

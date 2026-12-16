@@ -1,0 +1,24 @@
+diff --git a/src/audio.c b/src/audio.c
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -655,8 +655,11 @@
+ 
+ 	(void)aubuf_write_auframe(tx->aubuf, af);
+ 
++	/* Keep two 20 ms frames queued after the first one is sent, so
++	 * callback jitter does not make the polling transmitter skip
++	 * an RTP timestamp (audible gap). */
+ 	if (!re_atomic_rlx(&tx->aubuf_started) &&
+-	    (aubuf_cur_size(tx->aubuf) >= psize)) {
++	    (aubuf_cur_size(tx->aubuf) >= psize * 3)) {
+ 		re_atomic_rlx_set(&tx->aubuf_started, true);
+ 	}
+ }
+@@ -1285,6 +1288,7 @@
+ 			return err;
+ 		}
+ 
++		re_atomic_rlx_set(&tx->aubuf_started, false);
+ 		mtx_lock(tx->mtx);
+ 		/* recalculate and resize aubuf if ausrc_alloc changes prm */
+ 		err = autx_set_psize(tx, &prm);

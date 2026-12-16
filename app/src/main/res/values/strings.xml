@@ -136,8 +136,6 @@
     <string name="line_description">Line description (optional)</string>
     <string name="line_description_hint">Defaults to the local line name</string>
     <string name="invalid_line_description">Use up to 80 characters on one line.</string>
-    <string name="line_incoming">Incoming call</string>
-    <string name="line_ringing">Ringing</string>
     <string name="password">Password</string>
     <string name="show_password">Show password</string>
     <string name="hide_password">Hide password</string>

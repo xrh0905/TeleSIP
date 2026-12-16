@@ -318,7 +318,7 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
     private fun onEvent(event: SipEvent) {
         if (event.signal == Signal.INCOMING) registration.checkExpiry()
         diagnostics?.invoke(event.signal.wire, event.id, event.code, when (event.signal) {
-            Signal.STATS, Signal.FLOW -> event.value
+            Signal.STATS, Signal.AUDIO_DEBUG, Signal.FLOW -> event.value
             else -> ""
         })
         if (event.signal == Signal.BYE_RESULT && event.code !in 200..299 && event.code != 481) {

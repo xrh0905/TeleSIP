@@ -78,9 +78,11 @@ class SipConnection(
     }
 
     /** Never replace extras supplied by Telecom or another InCallService. */
-    fun updateInfo(label: String, recovering: Boolean, quality: VoiceQuality?, srtp: Boolean) {
+    fun updateInfo(label: String?, recovering: Boolean, quality: VoiceQuality?, srtp: Boolean) {
         if (finished) return
-        if (statusHints?.label != label) statusHints = StatusHints(label, line.icon, null)
+        // Null clears the hint so system UI falls back to the PhoneAccount line identity.
+        if (statusHints?.label?.toString() != label)
+            statusHints = label?.let { StatusHints(it, null, null) }
         val current = quality.takeIf { state == STATE_ACTIVE && !recovering }
         updateHd(current?.highDefinition == true)
         val fields = Bundle().apply {

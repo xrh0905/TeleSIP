@@ -136,8 +136,6 @@
     <string name="line_description">线路简述（可选）</string>
     <string name="line_description_hint">留空时沿用本机线路名称</string>
     <string name="invalid_line_description">请使用不超过 80 个字符的单行简述</string>
-    <string name="line_incoming">来电</string>
-    <string name="line_ringing">正在振铃</string>
     <string name="password">密码</string>
     <string name="show_password">显示密码</string>
     <string name="hide_password">隐藏密码</string>

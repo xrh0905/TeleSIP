@@ -24,7 +24,9 @@ static const char config[] =
     "opus_stereo no\n"
     "opus_sprop_stereo no\n"
     "opus_application voip\n"
+    "opus_complexity 5\n"
     "opus_inbandfec yes\n"
+    "audio_buffer 60-220\n"
     "audio_telev_multirate yes\n"
     "audio_jitter_buffer_type adaptive\n"
     "dns_getaddrinfo yes\n";

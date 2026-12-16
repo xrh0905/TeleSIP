@@ -505,7 +505,7 @@ public final class LocalPeer implements SipListener {
                     Media current = sessions.get(id);
                     if (current != null && current.opusProbe != null) current.opusProbe.ack(req);
                     if (current != null && current.path != null && current.path.late != null)
-                        current.path.late.ack(req);
+                        current.path.late.ack(req, provider);
                     if (current != null && current.repeatAnswer && current.acks.incrementAndGet() == 2)
                         System.out.println("Duplicate 2xx acknowledged");
                     System.out.println(current != null && current.invalidAnswer ? "ACK after invalid answer" : "ACK");
@@ -573,6 +573,7 @@ public final class LocalPeer implements SipListener {
     // ACK for the current transaction must never count as an ACK for the old one.
     private static final class LateInvite {
         private Response previous;
+        private Response latestResponse;
         private long latest = -1;
         private boolean replayed, oldAck, newAck;
 
@@ -598,7 +599,10 @@ public final class LocalPeer implements SipListener {
                 System.out.println("NET 9013 first reINVITE deferred");
             }
             if (!sameDialog(response) || sequence(response) <= sequence(previous)) return true;
-            if (latest < 0) latest = sequence(response);
+            if (latest < 0) {
+                latest = sequence(response);
+                latestResponse = response;
+            }
             return false;
         }
 
@@ -616,10 +620,17 @@ public final class LocalPeer implements SipListener {
             System.out.println("NET 9013 late 200 sent");
         }
 
-        synchronized void ack(Request request) {
+        synchronized void ack(Request request, SipProvider provider) {
             if (!sameDialog(request) || (oldAck && newAck)) return;
             if (replayed && sequence(request) == sequence(previous)) oldAck = true;
-            if (sequence(request) == latest) newAck = true;
+            if (sequence(request) == latest) {
+                newAck = true;
+                // The current 2xx is acknowledged: its fresh UDP mapping is alive now.
+                if (!replayed && latestResponse != null) {
+                    try { replay(latestResponse, provider); }
+                    catch (Exception e) { System.err.println("NET 9013 late response failed"); }
+                }
+            }
             if (oldAck && newAck) System.out.println("PASS late reINVITE ACK");
         }
     }
@@ -1026,6 +1037,9 @@ public final class LocalPeer implements SipListener {
 
     private static class Media {
         private static final int SSRC = 0x2a931580;
+        // Controlled downlink burstiness for local audio buffer checks (-Dburst=<ms>).
+        private static final int BURST_MS = Integer.getInteger("burst", 0);
+        private record Burst(byte[] data, InetSocketAddress target) {}
         private final DatagramSocket socket;
         private final Reports reports;
         private final EventCheck events;
@@ -1067,6 +1081,18 @@ public final class LocalPeer implements SipListener {
             socket.setSoTimeout(path == null ? 90000 : 300000);
             reports = control == null ? null : new Reports(control);
             if (reports != null) Thread.startVirtualThread(reports::listen);
+            ConcurrentLinkedQueue<Burst> bursts = new ConcurrentLinkedQueue<>();
+            if (BURST_MS > 0) Thread.startVirtualThread(() -> {
+                try {
+                    while (!socket.isClosed()) {
+                        Thread.sleep(BURST_MS);
+                        Burst burst;
+                        while ((burst = bursts.poll()) != null) {
+                            socket.send(new DatagramPacket(burst.data(), burst.data().length, burst.target()));
+                        }
+                    }
+                } catch (Exception ignored) { }
+            });
             Thread.startVirtualThread(() -> {
                 // Symmetric RTP: send 1 kHz PCMU to the observed loopback sender only.
                 ByteBuffer frame = ByteBuffer.allocate(172);
@@ -1077,6 +1103,10 @@ public final class LocalPeer implements SipListener {
                 int previous = -1;
                 int received = 0;
                 boolean matches = true;
+                long audioCount = 0, gapsOver50 = 0, maxGap = 0, badTs = 0, badSeq = 0;
+                long lastArrival = 0, firstArrival = 0;
+                int lastTs = 0, lastSeq = -1, expectedDelta = 0;
+                boolean haveTs = false;
                 try (socket) {
                     while (!socket.isClosed()) {
                         DatagramPacket packet = new DatagramPacket(new byte[2048], 2048);
@@ -1097,8 +1127,44 @@ public final class LocalPeer implements SipListener {
                             // sequence counter. Never echo keypad events or retain media.
                             if ((rtpFrame.get(0) & 0xc0) == 0x80 && audio &&
                                 packet.getLength() > 12) {
+                                if (codec != null) {
+                                    long now = System.nanoTime();
+                                    if (firstArrival == 0) firstArrival = now;
+                                    if (lastArrival != 0) {
+                                        long gap = TimeUnit.NANOSECONDS.toMillis(now - lastArrival);
+                                        if (gap > maxGap) maxGap = gap;
+                                        if (gap > 50) ++gapsOver50;
+                                        if (gap > 29) System.out.println("GAP " + codec.scenario +
+                                            " at=" + TimeUnit.NANOSECONDS.toMillis(now - firstArrival) +
+                                            "ms gap=" + gap + "ms n=" + audioCount);
+                                    }
+                                    lastArrival = now;
+                                    int ts = rtpFrame.getInt(4);
+                                    int gotSeq = rtpFrame.getShort(2) & 0xffff;
+                                    if (lastSeq >= 0 && ((gotSeq - lastSeq) & 0xffff) != 1) ++badSeq;
+                                    lastSeq = gotSeq;
+                                    if (haveTs) {
+                                        int delta = ts - lastTs;
+                                        if (expectedDelta == 0) expectedDelta = delta;
+                                        else if (delta != expectedDelta) {
+                                            ++badTs;
+                                            System.out.println("BADTS " + codec.scenario +
+                                                " at=" + TimeUnit.NANOSECONDS.toMillis(now - firstArrival) +
+                                                "ms delta=" + delta + " expected=" + expectedDelta +
+                                                " seq=" + gotSeq);
+                                        }
+                                    }
+                                    lastTs = ts;
+                                    haveTs = true;
+                                    ++audioCount;
+                                }
                                 rtpFrame.putShort(2, (short)++seq).putInt(8, ~rtpFrame.getInt(8));
-                                socket.send(packet);
+                                if (codec != null && BURST_MS > 0) {
+                                    byte[] copy = java.util.Arrays.copyOf(packet.getData(), packet.getLength());
+                                    bursts.add(new Burst(copy, new InetSocketAddress(packet.getAddress(), packet.getPort())));
+                                } else {
+                                    socket.send(packet);
+                                }
                                 if (codec != null && seq == 1) codec.confirmed(pt);
                             }
                             continue;
@@ -1132,7 +1198,14 @@ public final class LocalPeer implements SipListener {
                         else socket.send(response);
                     }
                 } catch (IOException ignored) { }
-                finally { close(); }
+                finally {
+                    if (codec != null && audioCount > 0) {
+                        System.out.println("PEER " + codec.scenario + " audio=" + audioCount +
+                            " maxGapMs=" + maxGap + " gapsOver50ms=" + gapsOver50 +
+                            " badTs=" + badTs + " expectedDelta=" + expectedDelta + " badSeq=" + badSeq);
+                    }
+                    close();
+                }
             });
         }
 

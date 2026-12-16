@@ -332,6 +332,13 @@ static int common_codecs(const struct stream *stream)
 }
 #endif
 
+#ifdef TS_TEST_PCM
+static int dump_audio(struct re_printf *pf, void *arg)
+{
+    return audio_debug(pf, arg);
+}
+#endif
+
 static void report_stats(struct ts_call *s)
 {
     struct audio *audio = call_audio(s->call);
@@ -418,6 +425,15 @@ int ts_call_command(struct ts_engine *e, const struct ts_command *cmd)
     }
     if (!s) return ENOENT;
 
+#ifdef TS_TEST_PCM
+    if (!strcmp(cmd->name, "diag")) {
+        char *text = NULL;
+        if (!re_sdprintf(&text, "%H", dump_audio, call_audio(s->call)))
+            emit(s, "audioDebug", 0, text);
+        mem_deref(text);
+        return 0;
+    }
+#endif
     if (!strcmp(cmd->name, "answer")) return ua_answer(e->ua, s->call, VIDMODE_OFF);
     if (!strcmp(cmd->name, "hold")) return request_hold(s, enable);
     if (!strcmp(cmd->name, "digit")) return queue_digit(s, cmd->value);

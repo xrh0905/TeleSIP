@@ -24,6 +24,7 @@ sealed class SipCommand(val name: String, val id: String = "", val value: String
     class Quality(id: String) : SipCommand("quality", id)
     class Flow(id: String) : SipCommand("flow", id)
     class Recover(id: String) : SipCommand("recover", id)
+    class Diag(id: String) : SipCommand("diag", id)
 }
 
 private fun bit(flag: Boolean) = if (flag) "1" else "0"
@@ -56,6 +57,7 @@ enum class Signal(val wire: String) {
     DTMF("dtmf"),
     STATS("stats"),
     QUALITY("quality"),
+    AUDIO_DEBUG("audioDebug"),
     FLOW("flow"),
     RECOVERY("recovery"),
     CLOSED("closed");
