@@ -169,7 +169,14 @@ static void update_audio(struct ts_call *s)
     audio_mute(audio, s->muted);
     int err = audio_allow_devices(audio, dir);
     if (err) emit(s, "error", -err, "media");
-    else if (dir == SDP_SENDRECV) check_media(s);
+    else {
+        if (dir == SDP_SENDRECV) check_media(s);
+        // Early media and remote hold are receive-only for the microphone.
+        // Send generated silence so NAT mappings and symmetric RTP can flow.
+        int keep = audio_early_keepalive(audio,
+            dir == SDP_RECVONLY && (s->early || s->remote_hold));
+        if (keep) emit(s, "error", -keep, "media");
+    }
 }
 
 static void hold_timeout(void *arg)
@@ -594,6 +601,8 @@ static void report_incoming(struct ts_call *s)
 
 static void clear_call(struct ts_call *s)
 {
+    if (s->call)
+        audio_early_keepalive(call_audio(s->call), false);
     tmr_cancel(&s->recovery_timeout);
     tmr_cancel(&s->digit_timer);
     tmr_cancel(&s->media_check);

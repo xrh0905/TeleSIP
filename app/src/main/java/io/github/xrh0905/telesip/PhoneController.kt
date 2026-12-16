@@ -104,8 +104,6 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
             }
             val stored = record.getOrNull()
             val requested = store.enabled
-            val stopped = requested && app.recentUserStop(store)
-            if (stopped) runCatching { store.standby(false) }
             // Only a successful, unlocked read can establish which UUID is current.
             // Reconcile before registering to recover even when stale lines fill Telecom's quota.
             if (current.calls == 0 && pending == null && !saving) {
@@ -118,10 +116,9 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
             current = current.copy(
                 loaded = true, account = stored?.account,
                 line = line?.status() ?: LineStatus.UNAVAILABLE,
-                standby = requested && !stopped && stored != null,
+                standby = requested && stored != null,
                 doNotDisturb = stored != null && store.doNotDisturb,
                 error = when {
-                    stopped -> app.getString(R.string.runtime_boot)
                     requested && !microphone -> app.getString(R.string.runtime_microphone)
                     else -> null
                 }
@@ -261,6 +258,12 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
         refresh()
         if (!current.standby || !current.running) setStandby(true)
         else registration.retry()
+    }
+
+    /** Restore the foreground listener after an OEM stop when the user brings the UI back. */
+    internal fun ensureStandby() {
+        if (current.loaded && !current.loadFailed && current.standby && current.account != null &&
+            granted(Manifest.permission.RECORD_AUDIO) && !current.running) startService()
     }
 
     internal fun granted(permission: String) =

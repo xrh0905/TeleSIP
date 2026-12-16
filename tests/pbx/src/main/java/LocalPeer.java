@@ -428,7 +428,11 @@ public final class LocalPeer implements SipListener {
                                 return;
                             }
                         }
-                        sessions.put(id, new Media("9007".equals(destination), events, path, codec));
+                        Media created = new Media("9007".equals(destination) || "9014".equals(destination),
+                            events, path, codec);
+                        if ("9014".equals(destination) && created.reports != null)
+                            created.reports.reporter(Media.SSRC ^ 0x4d3a91c2);
+                        sessions.put(id, created);
                     }
                     Media media = sessions.get(id);
                     if (!reinvite) {
@@ -475,7 +479,7 @@ public final class LocalPeer implements SipListener {
                                     provider.sendResponse(ok);
                                 }
                             } catch (SipException e) { System.err.println("Early media response error"); }
-                        }, 2800, TimeUnit.MILLISECONDS);
+                        }, 6000, TimeUnit.MILLISECONDS);
                     } else {
                         if (media.opusProbe != null) media.opusProbe.offered(req, answer.payload, held);
                         media.finalResponse = System.nanoTime();
@@ -706,8 +710,10 @@ public final class LocalPeer implements SipListener {
     private static final class Reports {
         private final DatagramSocket socket;
         private volatile int source, highest = -1;
+        private volatile int rtcpSsrc = Media.SSRC;
 
         Reports(DatagramSocket socket) { this.socket = socket; }
+        void reporter(int ssrc) { rtcpSsrc = ssrc; }
 
         void observe(ByteBuffer rtp) {
             int ssrc = rtp.getInt(8), seq = Short.toUnsignedInt(rtp.getShort(2));
@@ -720,13 +726,13 @@ public final class LocalPeer implements SipListener {
             }
         }
 
-        static byte[] reply(ByteBuffer sr, int highest, int dlsr) {
+        byte[] reply(ByteBuffer sr, int highest, int dlsr) {
             int lsr = sr.getInt(10); // Middle 32 bits of the 64-bit NTP timestamp.
             int lost = Math.min(0x7fffff, sr.getInt(20) >>> 3);
             return ByteBuffer.allocate(48)
-                .putInt(0x81c90007).putInt(Media.SSRC).putInt(sr.getInt(4))
+                .putInt(0x81c90007).putInt(rtcpSsrc).putInt(sr.getInt(4))
                 .putInt((32 << 24) | lost).putInt(highest).putInt(40).putInt(lsr).putInt(dlsr)
-                .putInt(0x81ca0003).putInt(Media.SSRC).put((byte)1).put((byte)4)
+                .putInt(0x81ca0003).putInt(rtcpSsrc).put((byte)1).put((byte)4)
                 .put("loop".getBytes(StandardCharsets.US_ASCII)).putShort((short)0).array();
         }
 

@@ -233,10 +233,11 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         private fun watchMedia(resumed: Boolean = false) {
             recovery.watch(session.monitorMedia, resumed)
-            if (!session.monitorMedia) {
+            val metadata = session.monitorMedia || session.phase == CallPhase.EARLY_MEDIA
+            if (!metadata) {
                 quality = null
                 srtp = false
-            } else if (quality == null || resumed) requestQuality()
+            } else if (metadata && (quality == null || resumed)) requestQuality()
             refreshStatus()
         }
 
@@ -253,12 +254,15 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                 session.remoteHold -> app.getString(R.string.media_remote_hold)
                 else -> null
             }
-            val info = quality.takeIf { session.monitorMedia && !recovering }
+            val info = quality.takeIf {
+                (session.monitorMedia || session.phase == CallPhase.EARLY_MEDIA) && !recovering
+            }
             c.updateInfo(hint, recovering, info, info != null && srtp)
         }
 
         private fun requestQuality() {
-            if (session.monitorMedia && !session.recovering) owner.send(SipCommand.Quality(id))
+            if ((session.monitorMedia || session.phase == CallPhase.EARLY_MEDIA) && !session.recovering)
+                owner.send(SipCommand.Quality(id))
         }
 
         fun detail(request: Boolean): CallDetail {
@@ -420,13 +424,19 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                     connection?.setRingbackRequested(true)
                     refreshStatus()
                 }
-                Signal.PROGRESS -> { session.progress(); connection?.setRingbackRequested(false); refreshStatus() }
+                Signal.PROGRESS -> {
+                    session.progress()
+                    connection?.setRingbackRequested(false)
+                    requestQuality()
+                    refreshStatus()
+                }
                 Signal.ESTABLISHED -> if (session.establish()) {
                     timeout?.invoke()
                     connection?.setRingbackRequested(false)
                     mute(muted)
                     connection?.connected()
                     watchMedia()
+                    if (quality != null) requestQuality()
                     if (!state.network) recovery.network(false)
                 }
                 Signal.MEDIA_READY -> session.mediaReady()
@@ -445,7 +455,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                 Signal.REMOTE_HELD -> { session.remoteHold(true); watchMedia(); silence() }
                 Signal.REMOTE_RESUMED -> { session.remoteHold(false); watchMedia() }
                 Signal.DTMF -> remoteTone(event.value.firstOrNull())
-                Signal.QUALITY -> if (session.monitorMedia && !session.recovering) {
+                Signal.QUALITY -> if ((session.monitorMedia || session.phase == CallPhase.EARLY_MEDIA) &&
+                    !session.recovering) {
                     val sample = VoiceQuality.parse(event.value)
                     val secure = event.code == 1 && sample != null
                     if (quality != sample || srtp != secure) {

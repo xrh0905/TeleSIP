@@ -1,0 +1,217 @@
+diff --git a/include/baresip.h b/include/baresip.h
+--- a/include/baresip.h
++++ b/include/baresip.h
+@@ -1482,6 +1482,7 @@
+ int  audio_update(struct audio *a);
+ int  audio_allow_devices(struct audio *a, enum sdp_dir allowed);
+ bool audio_capture_ready(const struct audio *a);
++int  audio_early_keepalive(struct audio *a, bool enable);
+ void audio_encoder_metrics(const struct audio *a, int *bandwidth_khz,
+ 			   int *payload_bps);
+ int  audio_start_source(struct audio *a, struct list *ausrcl,
+diff --git a/src/audio.c b/src/audio.c
+--- a/src/audio.c
++++ b/src/audio.c
+@@ -133,6 +133,21 @@
+ struct audio_recv;
+ 
+ 
++/** Silence RTP keepalive while only early-media audio may be received */
++struct audio_early {
++	struct tmr tmr;
++	struct mbuf *mb;
++	uint8_t *payload;
++	size_t len;
++	uint32_t interval;
++	uint32_t ts;
++	uint32_t step;
++	int pt;
++	bool active;
++	bool first;
++};
++
++
+ /** Generic Audio stream */
+ struct audio {
+ 	MAGIC_DECL                    /**< Magic number for debugging      */
+@@ -145,6 +160,7 @@
+ 	char *ausrc_dev;              /**< Initial audio source device     */
+ 	bool started;                 /**< Stream is started flag          */
+ 	enum sdp_dir allowed;         /**< Local Telecom audio permission  */
++	struct audio_early early;     /**< Early-media NAT keepalive        */
+ 	bool level_enabled;           /**< Audio level RTP ext. enabled    */
+ 	RE_ATOMIC bool conference;    /**< Local conference flag           */
+ 	uint8_t extmap_aulevel;       /**< ID Range 1-14 inclusive         */
+@@ -155,6 +171,156 @@
+ };
+ 
+ 
++static void early_tx_stop(struct audio *a)
++{
++	if (!a)
++		return;
++
++	tmr_cancel(&a->early.tmr);
++	a->early.mb = mem_deref(a->early.mb);
++	a->early.payload = mem_deref(a->early.payload);
++	a->early.len = 0;
++	a->early.active = false;
++}
++
++
++static int early_tx_prepare(struct audio *a)
++{
++	struct sdp_media *m;
++	const struct sdp_format *sc;
++	const struct aucodec *ac;
++	struct auenc_state *enc = NULL;
++	struct auenc_param prm = {.bitrate = 0};
++	struct mbuf *mb = NULL;
++	void *pcm = NULL;
++	uint8_t *payload = NULL;
++	uint32_t ptime;
++	size_t sampc, len;
++	bool marker = true;
++	int err;
++
++	m = stream_sdpmedia(a->strm);
++	sc = sdp_media_rformat(m, NULL);
++	if (!sc || !sc->data)
++		return ENOENT;
++	ac = sc->data;
++	if (!ac->ench || !ac->srate || !ac->ch || !ac->crate)
++		return ENOTSUP;
++
++	ptime = a->tx.ptime ? a->tx.ptime : 20;
++	sampc = (size_t)ac->srate * ac->ch * ptime / 1000;
++	mb = mbuf_alloc(STREAM_PRESZ + 1024);
++	pcm = mem_zalloc(sampc * aufmt_sample_size(AUFMT_S16LE), NULL);
++	if (!mb || !pcm) {
++		err = ENOMEM;
++		goto out;
++	}
++
++	if (ac->encupdh) {
++		err = ac->encupdh(&enc, ac, &prm, sc->params);
++		if (err)
++			goto out;
++	}
++	mb->pos = mb->end = STREAM_PRESZ;
++	len = mbuf_get_space(mb);
++	err = ac->ench(enc, &marker, mbuf_buf(mb), &len,
++		       AUFMT_S16LE, pcm, sampc);
++	if (err || !len || len > mb->size - STREAM_PRESZ) {
++		if (!err)
++			err = EPROTO;
++		goto out;
++	}
++
++	payload = mem_alloc(len, NULL);
++	if (!payload) {
++		err = ENOMEM;
++		goto out;
++	}
++	memcpy(payload, mbuf_buf(mb), len);
++
++	a->early.mb = mb;
++	a->early.payload = payload;
++	a->early.len = len;
++	a->early.interval = ptime;
++	a->early.step = ac->crate * ptime / 1000;
++	a->early.pt = sc->pt;
++	a->early.ts = rand_u16();
++	a->early.first = true;
++	stream_set_srate(a->strm, ac->crate, 0);
++	mb = NULL;
++	payload = NULL;
++
++out:
++	mem_deref(enc);
++	mem_deref(pcm);
++	mem_deref(mb);
++	mem_deref(payload);
++	return err;
++}
++
++
++static void early_tx_handler(void *arg)
++{
++	struct audio *a = arg;
++	struct mbuf *mb;
++	uint32_t delay = 20;
++	int err = 0;
++
++	if (!a || !a->early.active)
++		return;
++
++	if (a->allowed != SDP_RECVONLY || !stream_is_ready(a->strm) ||
++	    sdp_media_dir(stream_sdpmedia(a->strm)) == SDP_INACTIVE)
++		goto reschedule;
++
++	if (!a->early.mb) {
++		err = early_tx_prepare(a);
++		if (err) {
++			delay = err == ENOENT ? 20 : 100;
++			goto reschedule;
++		}
++	}
++
++	err = stream_enable_tx(a->strm, true);
++	if (err) {
++		delay = 100;
++		goto reschedule;
++	}
++
++	mb = a->early.mb;
++	mb->pos = STREAM_PRESZ;
++	mb->end = STREAM_PRESZ + a->early.len;
++	memcpy(mbuf_buf(mb), a->early.payload, a->early.len);
++	err = stream_send(a->strm, false, a->early.first, a->early.pt,
++			  a->early.ts, mb);
++	if (!err) {
++		a->early.first = false;
++		a->early.ts += a->early.step;
++	}
++	delay = err ? 100 : (a->early.interval ? a->early.interval : 20);
++
++reschedule:
++	if (a->early.active)
++		tmr_start(&a->early.tmr, delay, early_tx_handler, a);
++}
++
++
++int audio_early_keepalive(struct audio *a, bool enable)
++{
++	if (!a)
++		return EINVAL;
++	if (!enable) {
++		early_tx_stop(a);
++		return 0;
++	}
++	if (!a->early.active) {
++		a->early.active = true;
++		tmr_start(&a->early.tmr, 10, early_tx_handler, a);
++	}
++	return 0;
++}
++
++
+ /* RFC 6464 */
+ static const char *uri_aulevel = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
+ 
+@@ -232,6 +398,7 @@
+ 
+ 	debug("audio: destroyed (started=%d)\n", a->started);
+ 
++	early_tx_stop(a);
+ 	stop_tx(&a->tx, a);
+ 	stream_enable_rx(a->strm, false);
+ 	aurecv_stop(a->aur);
+@@ -858,6 +1025,7 @@
+ 		return ENOMEM;
+ 
+ 	MAGIC_INIT(a);
++	tmr_init(&a->early.tmr);
+ 
+ 	a->cfg = cfg->audio;
+ 	tx = &a->tx;

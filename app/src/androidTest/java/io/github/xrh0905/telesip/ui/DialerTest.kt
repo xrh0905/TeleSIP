@@ -82,6 +82,8 @@ class DialerTest {
     private var historyUnavailable = false
     private var systemHistoryVisits = 0
     private var appSettingsVisits = 0
+    private var batteryLimited = false
+    private var batteryVisits = 0
     private var saved: Account? = null
     private var phone by mutableStateOf(
         PhoneState(
@@ -165,8 +167,10 @@ class DialerTest {
                             Page.SETTINGS -> SettingsPage(
                                 phone, session.granted,
                                 blockedChannels = session.blockedChannels,
+                                batteryLimited = batteryLimited,
                                 onChannelSettings = { channelVisits.add(it) },
                                 onDoNotDisturb = { phone = phone.copy(doNotDisturb = it) },
+                                onBatterySettings = { batteryVisits++ },
                                 onBack = { session.back(phone.account) },
                                 onAccount = { session.edit(phone.account) },
                                 onRemove = { error("No removal in this fixture") },
@@ -434,6 +438,19 @@ class DialerTest {
         dialogAction(R.string.app_settings).assertIsDisplayed()
         dialogAction(R.string.cancel).performClick()
         compose.runOnIdle { assertTrue(phone.standby) }
+    }
+
+    @Test fun batteryRestrictionOffersBatterySettingsWhileStandbyIsOn() {
+        session.granted = setOf(Access.MIC, Access.ALERT)
+        batteryLimited = true
+        phone = phone.copy(standby = true, running = true)
+        render()
+        action(R.string.settings).performClick()
+        text(R.string.battery_hint).performScrollTo().assertIsDisplayed()
+        text(R.string.battery_settings).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(1, batteryVisits) }
+        batteryLimited = false
+        phone = phone.copy(standby = false, running = false)
     }
 
     @Test fun channelsShowIndependentPreferencesAndLinkToTheirOwnSettings() {

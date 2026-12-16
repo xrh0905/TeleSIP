@@ -38,7 +38,7 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
         }
         val q = call.quality
         return listOfNotNull(
-            getString(state), q?.codec, "HD".takeIf { q?.highDefinition == true },
+            getString(state), q?.codec,
             q?.sampleRateHz?.let { getString(R.string.media_rate, it / 1000) },
             if (call.srtp) "SRTP" else null,
         ).joinToString(" · ")
@@ -49,12 +49,10 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
         val q = call.quality
         when {
             call.phase != CallPhase.ACTIVE || call.localHold || call.remoteHold || call.reconnecting -> prefix
-            else -> {
-                val bitrate = q?.bitrateBps?.let { getString(R.string.media_bitrate, it / 1000.0) }
-                listOfNotNull(prefix, bitrate).joinToString(" · ") + "\n" +
-                    getString(R.string.media_metrics, loss(q?.receiveLoss), loss(q?.sendLoss),
-                        time(q?.roundTripMs), time(q?.receiveJitterMs), time(q?.sendJitterMs))
-            }
+            else -> prefix + "\n" +
+                getString(R.string.media_metrics, loss(q?.receiveLoss), loss(q?.sendLoss),
+                    time(q?.roundTripMs), time(q?.receiveJitterMs), time(q?.sendJitterMs),
+                    q?.bitrateBps?.let { getString(R.string.media_bitrate, it / 1000.0) } ?: unknown)
         }
     }.joinToString("\n")
     val open = PendingIntent.getActivity(this, 702, Intent(this, ReturnToCallActivity::class.java),

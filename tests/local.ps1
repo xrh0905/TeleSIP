@@ -103,7 +103,8 @@ try {
             Invoke-LocalCase bye '9006'
             if (!(Select-String -Path $out -Pattern 'Duplicate 2xx acknowledged' -Quiet)) { throw 'Second ACK missing.' }
             Invoke-LocalCase quality '9007'
-            if (!(Select-String -Path $out -Pattern '^PASS RTCP RR PCMU/8000$' -Quiet)) { throw 'RTCP report missing.' }
+            Invoke-LocalCase quality '9014'
+            if (@(Select-String -Path $out -Pattern '^PASS RTCP RR PCMU/8000$').Count -lt 2) { throw 'RTCP report missing.' }
             $account.codecs = 'opus'
             Invoke-LocalCase rtpClock '9008' -Provision
             Invoke-LocalCase rtpClock '9009'

@@ -101,6 +101,8 @@
     <string name="standby_on">保持 SIP 注册以接收来电。关闭不会中断正在进行的通话。</string>
     <string name="standby_stopped">后台接听未运行，请在设置中重试</string>
     <string name="standby_needs_mic">麦克风权限已关闭，后台接听已暂停。</string>
+    <string name="battery_hint">系统可能在息屏后停止后台接听。请在电池设置中将 TeleSIP 设为无限制；小米手机还需开启自启动。</string>
+    <string name="battery_settings">电池设置</string>
     <string name="standby_restore_mic">允许使用麦克风并恢复接听</string>
     <string name="notifications_missing">状态通知不可见，仍可用此开关停止后台接听。</string>
     <string name="allow_notifications">允许通知</string>

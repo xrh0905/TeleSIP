@@ -1,10 +1,12 @@
 package io.github.xrh0905.telesip.ui
 
+import android.app.ActivityManager
 import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.CallLog
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.ContactsPickerSessionContract
@@ -69,6 +71,7 @@ internal class UiSession : ViewModel() {
     var denied by mutableStateOf<Access?>(null)
     var granted by mutableStateOf(emptySet<Access>())
     var blockedChannels by mutableStateOf(emptySet<String>())
+    var batteryLimited by mutableStateOf(false)
     var requesting: Request? = null
     var askedForAlerts = false
 
@@ -230,11 +233,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshAccess()
         controller.refresh()
+        controller.ensureStandby()
     }
 
     private fun refreshAccess() {
         ui.granted = Access.granted(this)
         ui.blockedChannels = Access.blockedChannels(this)
+        val power = getSystemService(PowerManager::class.java)
+        val activity = getSystemService(ActivityManager::class.java)
+        ui.batteryLimited = power?.isIgnoringBatteryOptimizations(packageName) != true ||
+            activity?.isBackgroundRestricted == true
     }
 
     private fun acceptIntent(intent: Intent) {
@@ -296,6 +304,19 @@ class MainActivity : ComponentActivity() {
             .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
         runCatching { startActivity(intent) }.onFailure { openPermissions() }
+    }
+
+    private fun openBatterySettings() {
+        val packageUri = Uri.fromParts("package", packageName, null)
+        val exempt = getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
+        val direct = if (exempt) {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
+        } else {
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri)
+        }
+        if (runCatching { startActivity(direct); true }.getOrDefault(false)) return
+        if (runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); true }.getOrDefault(false)) return
+        openPermissions()
     }
 
     private fun openSystemRecents() {
@@ -361,7 +382,9 @@ class MainActivity : ComponentActivity() {
                             state = state,
                             access = ui.granted,
                             blockedChannels = ui.blockedChannels,
+                            batteryLimited = ui.batteryLimited,
                             onDoNotDisturb = { controller.setDoNotDisturb(it) },
+                            onBatterySettings = ::openBatterySettings,
                             onChannelSettings = ::openChannelSettings,
                             onBack = { ui.back(state.account) },
                             onAccount = { ui.edit(state.account) },

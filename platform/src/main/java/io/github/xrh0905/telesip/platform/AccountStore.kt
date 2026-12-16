@@ -34,12 +34,11 @@ class AccountStore(private val context: Context) {
     fun setDoNotDisturb(enabled: Boolean) {
         check(prefs.edit().putBoolean("doNotDisturb", enabled).commit())
     }
-    val lastAction get() = prefs.getLong("changed", 0L)
     // The random handle is already public to Telecom. Keep a recovery copy so a user
     // can remove the managed line even if Android has invalidated the profile key.
     val recoveryHandle get() = prefs.getString("handle", null)
     fun standby(value: Boolean) {
-        check(prefs.edit().putBoolean("requested", value).putLong("changed", System.currentTimeMillis()).commit())
+        check(prefs.edit().putBoolean("requested", value).commit())
     }
 
     private fun secret(create: Boolean): SecretKey {

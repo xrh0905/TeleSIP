@@ -286,7 +286,9 @@ class DeviceTest {
             await("current Opus details in call notification") {
                 val text = notices.activeNotifications.firstOrNull { it.id == 702 }?.notification
                     ?.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-                "Opus" in text && ("HD" in text) == hd && "kbit/s" in text
+                val lines = text.lines()
+                lines.size == 3 && "Opus" in lines[0] && "48 kHz" in lines[0] &&
+                    "HD" !in text && "kbit/s" !in lines[0] && "kbit/s" in lines[2]
             }
         }
     }
@@ -621,6 +623,40 @@ class DeviceTest {
                 await("early media") { events.any { it.first == "progress" } }
                 val early = events.first { it.first == "progress" }.second
                 main { assertNull("Setup phases leave StatusHints to the dialer", controller.calls.connection(early)?.statusHints) }
+                await("early media codec", 8) {
+                    var codec: String? = null
+                    main { codec = controller.calls.details(false).singleOrNull()?.quality?.codec }
+                    codec == "PCMU"
+                }
+                main {
+                    val extras = checkNotNull(controller.calls.connection(early)?.extras)
+                    assertEquals("PCMU", extras.getString(CallExtras.CODEC))
+                    assertEquals(Connection.AUDIO_CODEC_G711U, extras.getInt(Connection.EXTRA_AUDIO_CODEC))
+                    assertEquals(8000, extras.getInt(CallExtras.SAMPLE_RATE_HZ))
+                    assertFalse(extras.containsKey(CallExtras.RX_LOSS_BP))
+                    assertFalse(extras.containsKey(CallExtras.TX_LOSS_BP))
+                    assertFalse(extras.containsKey(CallExtras.RTT_MS))
+                    assertFalse(extras.containsKey(CallExtras.RX_JITTER_MS))
+                    assertFalse(extras.containsKey(CallExtras.TX_JITTER_MS))
+                }
+                val notices = checkNotNull(app.getSystemService(NotificationManager::class.java))
+                await("early media notification", 10) {
+                    val text = notices.activeNotifications.firstOrNull { it.id == 702 }?.notification
+                        ?.extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+                    val lines = text.lines()
+                    lines.size == 1 && lines[0].contains(app.getString(R.string.media_early)) &&
+                        "PCMU" in text && "HD" !in text && "kbit/s" !in text
+                }
+                val earlyStart = counters(early)
+                SystemClock.sleep(900)
+                val earlyEnd = counters(early)
+                assertTrue("Early media RTP in", earlyEnd[1] - earlyStart[1] >= 12)
+                val diagBefore = audioDiag.size
+                main { assertTrue(controller.send(SipCommand.Diag(early))) }
+                await("early audio diagnostic") { audioDiag.size > diagBefore }
+                val diag = audioDiag.last()
+                Log.i("TeleSIP.Test", "earlyAudioDiag=$diag")
+                assertTrue("Early media player missing: $diag", diag.contains("player: aaudio"))
             }
             if (test == "cancel" || test == "busy") {
                 if (test == "cancel") {
@@ -712,7 +748,12 @@ class DeviceTest {
                 }
                 val notification = checkNotNull(active)
                 val detail = notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
-                assertTrue(detail.contains("PCMU"))
+                val lines = detail.lines()
+                assertEquals(3, lines.size)
+                assertTrue(lines[0].contains("PCMU"))
+                assertFalse(lines[0].contains("kbit/s"))
+                assertFalse(detail.contains("HD"))
+                assertTrue(lines[2].contains(app.getString(R.string.media_bitrate, 64.0)))
                 assertTrue(detail.contains(loss))
                 assertFalse(detail.contains(target))
                 assertNotNull(notification.publicVersion)

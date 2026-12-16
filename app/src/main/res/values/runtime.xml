@@ -12,7 +12,7 @@
     <string name="media_early">Early media</string>
     <string name="media_dial">Calling</string>
     <string name="media_index">Call %1$d · %2$s</string>
-    <string name="media_metrics">Loss ↓ %1$s  ↑ %2$s · RTT %3$s\nJitter ↓ %4$s  ↑ %5$s</string>
+    <string name="media_metrics">Loss ↓ %1$s  ↑ %2$s · RTT %3$s\nJitter ↓ %4$s  ↑ %5$s · %6$s</string>
     <string name="runtime_bye">The server did not confirm hang-up (%1$d). The remote call may still be active.</string>
     <string name="runtime_invalid">Check this field: %1$s</string>
     <string name="runtime_busy">Finish both calls before changing the account.</string>
@@ -21,7 +21,6 @@
     <string name="runtime_system">This device could not open calling accounts.</string>
     <string name="runtime_security">Check call and microphone permissions.</string>
     <string name="runtime_start">Background reception could not start. Open TeleSIP to retry.</string>
-    <string name="runtime_boot">Background reception stopped. Tap retry to resume.</string>
     <string name="runtime_engine">Could not start the SIP engine or load trusted certificates.</string>
     <string name="runtime_sip">SIP status %1$d</string>
     <string name="runtime_transport">Connection or TLS error (%1$d)</string>

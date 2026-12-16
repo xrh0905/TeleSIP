@@ -83,14 +83,14 @@ class SipConnection(
         // Null clears the hint so system UI falls back to the PhoneAccount line identity.
         if (statusHints?.label?.toString() != label)
             statusHints = label?.let { StatusHints(it, null, null) }
-        val current = quality.takeIf { state == STATE_ACTIVE && !recovering }
+        val current = quality.takeIf { !recovering }
         updateHd(current?.highDefinition == true)
         val fields = Bundle().apply {
             putString(CallExtras.LINE, line.label)
             putBoolean(CallExtras.RECONNECTING, recovering)
             if (current != null) {
                 if (srtp) putBoolean(CallExtras.SRTP, true)
-                addQuality(current)
+                addQuality(current, metrics = state == STATE_ACTIVE)
             }
         }
         val keys = fields.keySet().toSet()
@@ -153,7 +153,7 @@ object CallExtras {
     const val TX_JITTER_MS = PREFIX + "TX_JITTER_MS"
 }
 
-private fun Bundle.addQuality(q: VoiceQuality) {
+private fun Bundle.addQuality(q: VoiceQuality, metrics: Boolean) {
     q.codec?.let { putString(CallExtras.CODEC, it) }
     // Android has no Opus enum. A sample/clock rate is not the codec bandwidth.
     val codec = when (q.codec) {
@@ -166,9 +166,11 @@ private fun Bundle.addQuality(q: VoiceQuality) {
     q.bitrateBps?.let { putFloat(Connection.EXTRA_AUDIO_CODEC_BITRATE_KBPS, it / 1000f) }
     q.bandwidthKhz?.let { putFloat(Connection.EXTRA_AUDIO_CODEC_BANDWIDTH_KHZ, it.toFloat()) }
     q.sampleRateHz?.let { putInt(CallExtras.SAMPLE_RATE_HZ, it) }
-    q.roundTripMs?.let { putInt(CallExtras.RTT_MS, it) }
-    q.receiveLoss?.let { putInt(CallExtras.RX_LOSS_BP, it) }
-    q.sendLoss?.let { putInt(CallExtras.TX_LOSS_BP, it) }
-    q.receiveJitterMs?.let { putInt(CallExtras.RX_JITTER_MS, it) }
-    q.sendJitterMs?.let { putInt(CallExtras.TX_JITTER_MS, it) }
+    if (metrics) {
+        q.roundTripMs?.let { putInt(CallExtras.RTT_MS, it) }
+        q.receiveLoss?.let { putInt(CallExtras.RX_LOSS_BP, it) }
+        q.sendLoss?.let { putInt(CallExtras.TX_LOSS_BP, it) }
+        q.receiveJitterMs?.let { putInt(CallExtras.RX_JITTER_MS, it) }
+        q.sendJitterMs?.let { putInt(CallExtras.TX_JITTER_MS, it) }
+    }
 }

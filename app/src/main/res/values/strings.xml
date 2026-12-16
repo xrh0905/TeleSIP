@@ -101,6 +101,8 @@
     <string name="standby_on">Keeps your SIP registration active. Turning this off leaves ongoing calls connected.</string>
     <string name="standby_stopped">Background reception stopped. Tap Retry.</string>
     <string name="standby_needs_mic">Background reception is paused because microphone access is off.</string>
+    <string name="battery_hint">Android may stop background reception while the screen is off. Set TeleSIP to unrestricted in battery settings. On Xiaomi, also allow autostart.</string>
+    <string name="battery_settings">Battery settings</string>
     <string name="standby_restore_mic">Allow microphone and resume</string>
     <string name="notifications_missing">Status notifications are hidden. Use this switch to stop listening for calls.</string>
     <string name="allow_notifications">Allow notifications</string>

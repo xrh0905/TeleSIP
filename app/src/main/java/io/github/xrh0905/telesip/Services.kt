@@ -1,9 +1,7 @@
 package io.github.xrh0905.telesip
 
 import android.Manifest
-import android.app.ActivityManager
 import android.app.Application
-import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -48,17 +46,11 @@ class TeleSipApp : Application(), TelecomHost {
     }
 }
 
-internal fun Context.recentUserStop(store: AccountStore): Boolean = runCatching {
-    val info = getSystemService(ActivityManager::class.java)
-        ?.getHistoricalProcessExitReasons(packageName, 0, 1)?.firstOrNull()
-    info != null && info.timestamp > store.lastAction && info.reason == ApplicationExitInfo.REASON_USER_REQUESTED
-}.getOrDefault(false)
-
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val store = AccountStore(context)
-        if (store.enabled && !context.recentUserStop(store) &&
+        if (store.enabled &&
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             runCatching { context.startForegroundService(Intent(context, StandbyService::class.java)) }
         }

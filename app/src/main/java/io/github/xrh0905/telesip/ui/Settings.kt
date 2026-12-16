@@ -78,8 +78,10 @@ internal fun SettingsPage(
     state: PhoneState,
     access: Set<Access>,
     blockedChannels: Set<String>,
+    batteryLimited: Boolean,
     onChannelSettings: (String) -> Unit,
     onDoNotDisturb: (Boolean) -> Unit,
+    onBatterySettings: () -> Unit,
     onBack: () -> Unit,
     onAccount: () -> Unit,
     onRemove: () -> Unit,
@@ -228,6 +230,16 @@ internal fun SettingsPage(
                         checked = state.doNotDisturb,
                         onChanged = onDoNotDisturb,
                     )
+                    if (state.standby && batteryLimited) {
+                        Text(
+                            stringResource(R.string.battery_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.tertiary,
+                        )
+                        TextButton(onClick = onBatterySettings) {
+                            Text(stringResource(R.string.battery_settings))
+                        }
+                    }
                 }
             }
 

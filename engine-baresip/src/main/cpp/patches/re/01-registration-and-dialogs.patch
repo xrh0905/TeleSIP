@@ -326,7 +326,7 @@ index 0922380..8d05a90 100644
  };
  
  
-@@ -125,10 +142,62 @@ void rtcp_calc_rtt(uint32_t *rtt, uint32_t lsr, uint32_t dlsr)
+@@ -125,10 +142,64 @@ void rtcp_calc_rtt(uint32_t *rtt, uint32_t lsr, uint32_t dlsr)
  }
  
  
@@ -370,26 +370,28 @@ index 0922380..8d05a90 100644
 +		return;
 +
 +	if (sess->txstat.psent) {
-+		bool samples = rr->last_seq &&
++		bool fresh = rr->last_seq &&
 +			(!sess->feedback.valid ||
 +			 sess->feedback.reporter != mbr->src ||
 +			 sess->feedback.last_seq != rr->last_seq);
++		if (fresh) {
++			sess->feedback.loss_bp =
++				(int)((rr->fraction * 10000u + 128) / 256);
++			sess->feedback.jitter_ms =
++				jitter_ms(rr->jitter, sess->srate_tx);
++		}
 +		sess->feedback.valid = true;
 +		sess->feedback.reporter = mbr->src;
 +		sess->feedback.last_seq = rr->last_seq;
 +		sess->feedback.clock = sess->srate_tx;
 +		sess->feedback.received_ms = tmr_jiffies();
-+		sess->feedback.loss_bp = samples ?
-+			(int)((rr->fraction * 10000u + 128) / 256) : -1;
-+		sess->feedback.jitter_ms = samples ?
-+			jitter_ms(rr->jitter, sess->srate_tx) : -1;
 +		sess->feedback.rtt_ms = report_rtt(sess, rr);
 +	}
 +
  	/* Lost */
  	mbr->cum_lost = rr->lost;
  
-@@ -199,6 +268,8 @@ static void handle_incoming_bye(struct rtcp_sess *sess,
+@@ -199,6 +270,8 @@ static void handle_incoming_bye(struct rtcp_sess *sess,
  		struct rtp_member *mbr;
  
  		mbr = rtp_member_find(sess->members, msg->r.bye.srcv[i]);
@@ -398,7 +400,7 @@ index 0922380..8d05a90 100644
  		if (mbr) {
  			if (mbr->s)
  				--sess->senderc;
-@@ -450,6 +521,13 @@ static int mk_sr(struct rtcp_sess *sess, struct mbuf *mb)
+@@ -450,6 +523,13 @@ static int mk_sr(struct rtcp_sess *sess, struct mbuf *mb)
  				  rtp_sess_ssrc(sess->rs), ntp.hi, ntp.lo,
  				  rtp_ts, txstat.psent, txstat.osent,
  				  encode_handler, sess->members);
@@ -412,7 +414,7 @@ index 0922380..8d05a90 100644
  	}
  	else {
  		/* No packets were sent yet, no NTP/RTP timestamps available,
-@@ -641,22 +719,36 @@ void rtcp_sess_rx_rtp(struct rtcp_sess *sess, struct rtp_header *hdr,
+@@ -641,22 +721,36 @@ void rtcp_sess_rx_rtp(struct rtcp_sess *sess, struct rtp_header *hdr,
  		++sess->senderc;
  	}
  
@@ -452,7 +454,7 @@ index 0922380..8d05a90 100644
  	}
  
  	mbr->s->last_rtp_ts = hdr->ts;
-@@ -666,6 +758,51 @@ out:
+@@ -666,6 +760,52 @@ out:
  }
  
  
@@ -487,9 +489,10 @@ index 0922380..8d05a90 100644
 +			out->rx_jitter_ms = jitter_ms(s->jitter >> 4,
 +						      sess->srate_rx);
 +	}
-+	/* Ignore reports from an unrelated or superseded media source. */
-+	if (sess->feedback.valid && rx_ssrc &&
-+	    sess->feedback.reporter == *rx_ssrc &&
++	/* RTCP reporters do not always share the media SSRC (for example
++	 * media relays). Any fresh report for our SSRC is relevant; only
++	 * a reflected local SSRC is refused. */
++	if (sess->feedback.valid &&
 +	    sess->feedback.reporter != rtp_sess_ssrc(rs) &&
 +	    now - sess->feedback.received_ms <= QUALITY_MAX_AGE) {
 +		out->tx_loss_bp = sess->feedback.loss_bp;

@@ -81,6 +81,15 @@ try {
         Open-LabSettings
         Select-LabItem 'Receive calls in background' -Tap
         Wait-LabState { (Get-LabRegistrations) -gt 0 -and (Test-LabListener) } 'R8 build standby without call media'
+        $beforeForceStop = Get-LabRegistrations
+        Invoke-LabDevice shell am force-stop $pkg
+        Wait-LabState { !(Test-LabListener) } 'background service force stopped'
+        Invoke-LabDevice shell am start -W -n "$pkg/.ui.MainActivity" | Out-Null
+        Open-LabSettings
+        Wait-LabState { (Test-LabListener) -and (Get-LabRegistrations) -gt $beforeForceStop } 'standby restored after reopening app' 60
+        $view = Read-LabScreen
+        if (!$view.SelectSingleNode("//*[@package='$pkg' and @text='Keeps your SIP registration active. Turning this off leaves ongoing calls connected.']")) { throw 'Background reception turned off after reopen.' }
+        Write-Host 'Verified system force-stop does not clear background reception preference.'
         Select-LabItem 'Registered'
         Invoke-LabDevice shell pm revoke $pkg android.permission.POST_NOTIFICATIONS
         Open-LabSettings
