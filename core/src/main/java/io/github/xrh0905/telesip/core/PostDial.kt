@@ -51,7 +51,7 @@ class PostDial(private var suffix: String, private val timer: Scheduler, private
         if (ended || ready == active) return
         active = ready
         if (ready) {
-            if (step != Step.DONE) later(remaining)
+            if (step != Step.DONE && step != Step.WAIT) later(remaining)
         } else {
             if (cancelTask != null) remaining = (deadline - timer.now()).coerceAtLeast(0)
             unschedule()
@@ -66,7 +66,7 @@ class PostDial(private var suffix: String, private val timer: Scheduler, private
 
     private fun advance() {
         when (step) {
-            Step.DONE -> return
+            Step.DONE, Step.WAIT -> return
             Step.TONE -> {
                 out.digit(null)
                 step = Step.GAP
@@ -86,7 +86,6 @@ class PostDial(private var suffix: String, private val timer: Scheduler, private
             }
             'W' -> {
                 step = Step.WAIT
-                later(60_000)
                 out.waiting(suffix)
             }
             else -> {

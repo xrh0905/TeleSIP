@@ -74,7 +74,7 @@ data class Account(
         if (ignoreTlsErrors && transport != "tls") return "ignoreTlsErrors"
         if (mwi && mwiPassive && (transport != "tls" || ignoreTlsErrors)) return "mwiPassive"
         if (mwiTarget.isNotEmpty() && !mwiTarget.matches(Regex("""[a-zA-Z0-9!~*'()+._-]{1,255}"""))) return "mwiTarget"
-        if (voicemail.isNotEmpty() && runCatching { parseDial(voicemail).postDial.isEmpty() }.getOrDefault(false).not()) return "voicemail"
+        if (voicemail.isNotEmpty() && runCatching { parseDial(voicemail) }.isFailure) return "voicemail"
         return null
     }
 

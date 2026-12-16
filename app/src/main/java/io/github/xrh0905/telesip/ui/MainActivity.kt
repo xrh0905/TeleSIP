@@ -67,6 +67,7 @@ internal class UiSession : ViewModel() {
     private var previousPage = Page.HOME
     val dial = DialInput()
     var pickNumbers by mutableStateOf(emptyList<String>())
+    var pickReview by mutableStateOf(false)
     var review by mutableStateOf<Request.Dial?>(null)
     var denied by mutableStateOf<Access?>(null)
     var granted by mutableStateOf(emptySet<Access>())
@@ -100,7 +101,7 @@ internal class UiSession : ViewModel() {
     }
 
     fun previewRecent(number: String) {
-        dial.loadExternal(historyNumber(number) ?: return)
+        dial.load(historyNumber(number) ?: return)
         page = Page.HOME
     }
 
@@ -113,7 +114,7 @@ internal class UiSession : ViewModel() {
             "sip", "sips" -> uri.toString().let { if ('@' in it) it else Uri.decode(it) }
             else -> return
         }
-        importNumbers(listOf(address), warn)
+        importNumbers(listOf(address), warn, review = true)
     }
 
     fun readContact(resolver: ContentResolver, uri: Uri, warn: (Int) -> Unit) {
@@ -134,16 +135,19 @@ internal class UiSession : ViewModel() {
                     emptyList()
                 }
             }
-            importNumbers(numbers, warn)
+            importNumbers(numbers, warn, review = false)
         }
     }
 
-    fun importNumbers(numbers: List<String>, warn: (Int) -> Unit) {
+    fun importNumbers(numbers: List<String>, warn: (Int) -> Unit, review: Boolean) {
         val valid = numbers.filter { runCatching { parseDial(it) }.isSuccess }
         when {
             valid.isEmpty() -> warn(if (numbers.isEmpty()) R.string.no_number else R.string.invalid_number)
-            valid.size == 1 && dial.text.isEmpty() && page == Page.HOME -> dial.loadExternal(valid.first())
-            else -> pickNumbers = valid
+            valid.size == 1 && dial.text.isEmpty() && page == Page.HOME -> dial.load(valid.first(), review)
+            else -> {
+                pickNumbers = valid
+                pickReview = review
+            }
         }
     }
 
@@ -164,7 +168,7 @@ internal class UiSession : ViewModel() {
                 warn(R.string.check_line)
             }
             target == null -> warn(R.string.invalid_number)
-            (!mailbox && dial.imported) || target.postDial.isNotEmpty() -> review = request
+            !mailbox && dial.imported -> review = request
             else -> ready(request)
         }
     }
@@ -328,6 +332,7 @@ class MainActivity : ComponentActivity() {
         controller.delete()
         ui.dial.clear()
         ui.pickNumbers = emptyList()
+        ui.pickReview = false
         ui.review = null
         ui.page = Page.HOME
     }
@@ -412,7 +417,6 @@ class MainActivity : ComponentActivity() {
             state, ui,
             onPermissionSettings = ::openPermissions,
             onConfirmCall = { request(it) },
-            onPostDial = { id, proceed -> controller.postDial(id, proceed) },
             onRemove = ::removeAccount,
         )
     }

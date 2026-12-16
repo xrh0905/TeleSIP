@@ -24,6 +24,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.xrh0905.telesip.core.parseDial
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -157,7 +158,7 @@ class DialFormatterTest {
         field.performClick().performSemanticsAction(SemanticsActions.PasteText)
         compose.runOnIdle {
             assertEquals(raw, input.text)
-            assertTrue(input.imported)
+            assertFalse(input.imported)
             clipboard.entry = null
         }
         field.assert(hasText(formatter.format(raw)))

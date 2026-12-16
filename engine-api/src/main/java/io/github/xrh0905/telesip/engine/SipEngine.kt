@@ -17,6 +17,7 @@ sealed class SipCommand(val name: String, val id: String = "", val value: String
     class Answer(id: String) : SipCommand("answer", id)
     class Hangup(id: String) : SipCommand("hangup", id)
     class Reject(id: String, status: Int = 486) : SipCommand("reject", id, status.toString())
+    class Deflect(id: String, address: String) : SipCommand("deflect", id, address)
     class Hold(id: String, held: Boolean) : SipCommand("hold", id, bit(held))
     class Mute(id: String, muted: Boolean) : SipCommand("mute", id, bit(muted))
     class Digit(id: String, key: Char?) : SipCommand("digit", id, key?.toString().orEmpty())

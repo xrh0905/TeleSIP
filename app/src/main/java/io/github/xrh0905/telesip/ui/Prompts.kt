@@ -18,7 +18,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,26 +82,12 @@ internal fun Prompts(
     ui: UiSession,
     onPermissionSettings: () -> Unit,
     onConfirmCall: (Request.Dial) -> Unit,
-    onPostDial: (String, Boolean) -> Unit,
     onRemove: () -> Unit,
 ) {
     if (!state.loaded || state.loadFailed) return
-    val wait = state.waiting.entries.firstOrNull()
     val denied = ui.denied
     val review = ui.review
     when {
-        wait != null -> key(wait.key) {
-            Question(
-                title = stringResource(R.string.send_digits),
-                confirm = stringResource(R.string.send),
-                dismiss = stringResource(R.string.cancel_remaining),
-                yes = { onPostDial(wait.key, true) },
-                no = { onPostDial(wait.key, false) },
-            ) {
-                val display = rememberDialFormatter()?.format(wait.value) ?: wait.value
-                Text(stringResource(R.string.wait_message, display))
-            }
-        }
         denied != null -> Question(
             title = stringResource(R.string.access_needed, stringResource(denied.label)),
             confirm = stringResource(R.string.app_settings),
@@ -147,7 +132,7 @@ internal fun Prompts(
         }
         ui.page == Page.HOME && ui.pickNumbers.isNotEmpty() -> AlertDialog(
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            onDismissRequest = { ui.pickNumbers = emptyList() },
+            onDismissRequest = { ui.pickNumbers = emptyList(); ui.pickReview = false },
             title = { Text(stringResource(R.string.choose_number)) },
             text = {
                 val formatter = rememberDialFormatter()
@@ -156,8 +141,9 @@ internal fun Prompts(
                         val target = parseDial(original)
                         Column(
                             Modifier.fillMaxWidth().clickable {
-                                ui.dial.loadExternal(original)
+                                ui.dial.load(original, ui.pickReview)
                                 ui.pickNumbers = emptyList()
+                                ui.pickReview = false
                             }.padding(vertical = 14.dp),
                         ) {
                             Text(formatter?.format(target.main) ?: target.main, style = MaterialTheme.typography.titleMedium)
@@ -169,7 +155,7 @@ internal fun Prompts(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { ui.pickNumbers = emptyList() }) {
+                TextButton(onClick = { ui.pickNumbers = emptyList(); ui.pickReview = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },

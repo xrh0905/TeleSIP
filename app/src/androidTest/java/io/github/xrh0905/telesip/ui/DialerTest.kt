@@ -72,7 +72,6 @@ class DialerTest {
     private val session = UiSession()
     private val requests = mutableListOf<String>()
     private val warnings = mutableListOf<Int>()
-    private val confirmations = mutableListOf<Pair<String, Boolean>>()
     private var openedSystem = false
     private val channelVisits = mutableListOf<String>()
     private var loadRetries = 0
@@ -148,7 +147,9 @@ class DialerTest {
                                 onRecents = { session.page = Page.RECENTS },
                                 onSettings = { session.page = Page.SETTINGS },
                                 onAddAccount = { session.edit(null) },
-                                onContacts = { session.importNumbers(listOf("7000", "8001,3;4"), warnings::add) },
+                                onContacts = {
+                                    session.importNumbers(listOf("7000", "8001,3;4"), warnings::add, review = false)
+                                },
                                 onDial = { session.prepareCall(phone, warnings::add, ::record) },
                                 onMailbox = { session.prepareCall(phone, warnings::add, ::record, mailbox = true) },
                             )
@@ -198,10 +199,6 @@ class DialerTest {
                     phone, session,
                     onPermissionSettings = {},
                     onConfirmCall = ::record,
-                    onPostDial = { id, proceed ->
-                        confirmations.add(id to proceed)
-                        phone = phone.copy(waiting = phone.waiting - id)
-                    },
                     onRemove = { error("No removal in this fixture") },
                 )
             }
@@ -274,7 +271,7 @@ class DialerTest {
         text(R.string.history_empty).assertIsDisplayed()
     }
 
-    @Test fun simCallHistoryShowsOnlyTheMainNumberAndRequiresNewApproval() {
+    @Test fun simCallHistoryShowsOnlyTheMainNumberAndDialsDirectly() {
         history = listOf(recent(1, "7001PP12W34", Calls.OUTGOING_TYPE))
         session.granted = setOf(Access.HISTORY)
         render()
@@ -291,14 +288,12 @@ class DialerTest {
         compose.onNodeWithText("7001").performClick()
         compose.runOnIdle {
             assertEquals(Page.HOME, session.page)
-            assertTrue(requests.isEmpty() && session.dial.imported)
+            assertTrue(requests.isEmpty() && !session.dial.imported)
             assertEquals("7001", session.dial.text)
         }
+        text(R.string.review_before_call).assertDoesNotExist()
         text(R.string.call).performClick()
-        text(R.string.review_call).assertIsDisplayed()
-        text(R.string.post_dial_warning).assertDoesNotExist()
-        compose.runOnIdle { assertTrue(requests.isEmpty()) }
-        dialogAction(R.string.call).performClick()
+        text(R.string.review_call).assertDoesNotExist()
         compose.runOnIdle { assertEquals(listOf("7001"), requests) }
     }
 
@@ -360,7 +355,7 @@ class DialerTest {
         text(R.string.sim_ringing).assertDoesNotExist()
     }
 
-    @Test fun postDialSequenceRequiresApproval() {
+    @Test fun postDialSequenceDialsWithoutApproval() {
         render()
         "1000".forEach { digit(it) }
         repeat(2) { digit('*', hold = true) }
@@ -371,12 +366,30 @@ class DialerTest {
         digit('#')
         compose.runOnIdle { assertEquals("1000PP23W4#", session.dial.text) }
         text(R.string.call).assertIsEnabled().performClick()
-        text(R.string.post_dial_warning).assertIsDisplayed()
-        dialogAction(R.string.cancel).performClick()
-        compose.runOnIdle { assertTrue(requests.isEmpty()) }
-        text(R.string.call).performClick()
-        dialogAction(R.string.call).performClick()
         compose.runOnIdle { assertEquals(listOf("1000PP23W4#"), requests) }
+        text(R.string.review_call).assertDoesNotExist()
+        text(R.string.post_dial_warning).assertDoesNotExist()
+    }
+
+    @Test fun pastedOrTypedNumberDialsWithoutApproval() {
+        render()
+        compose.onNode(hasSetTextAction()).performTextInput("7000P1W2#")
+        compose.runOnIdle { assertTrue(!session.dial.imported) }
+        text(R.string.call).performClick()
+        compose.runOnIdle { assertEquals(listOf("7000P1W2#"), requests) }
+        text(R.string.review_call).assertDoesNotExist()
+        text(R.string.review_before_call).assertDoesNotExist()
+    }
+
+    @Test fun replacingExternalNumberWithManualTextClearsReview() {
+        session.receiveIntent(Intent(Intent.ACTION_DIAL, Uri.parse("tel:7000")), warnings::add)
+        render()
+        compose.runOnIdle { assertTrue(session.dial.imported) }
+        compose.onNode(hasSetTextAction()).performTextReplacement("8000P1")
+        compose.runOnIdle { assertTrue(!session.dial.imported) }
+        text(R.string.call).performClick()
+        compose.runOnIdle { assertEquals(listOf("8000P1"), requests) }
+        text(R.string.review_call).assertDoesNotExist()
     }
 
     @Test fun externalSipAddressKeepsParametersAndRequiresConfirmation() {
@@ -391,25 +404,27 @@ class DialerTest {
         compose.runOnIdle { assertEquals(listOf(uri), requests) }
     }
 
-    @Test fun contactChoicePreservesOriginalDigitsAndShowsOnlyTheMainNumberInTheDialog() {
+    @Test fun contactChoicePreservesOriginalDigitsAndDialsDirectly() {
         render()
         action(R.string.contacts).performClick()
         compose.onNodeWithText("8001").performClick()
-        text(R.string.call).performClick()
-        dialogAction(R.string.cancel).assertIsDisplayed()
-        compose.onNode(hasText("8001,3;4") and hasAnyAncestor(isDialog())).assertDoesNotExist()
         compose.runOnIdle {
             assertEquals("8001,3;4", session.dial.text)
-            assertTrue(requests.isEmpty())
+            assertTrue(!session.dial.imported)
         }
+        text(R.string.call).performClick()
+        text(R.string.review_call).assertDoesNotExist()
+        text(R.string.post_dial_warning).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf("8001,3;4"), requests) }
     }
 
-    @Test fun waitingCallsAreConfirmedIndependently() {
-        phone = phone.copy(waiting = linkedMapOf("a" to "7000", "b" to "7001"))
+    @Test fun singleContactNumberDialsWithoutApproval() {
         render()
-        dialogAction(R.string.cancel_remaining).performClick()
-        dialogAction(R.string.send).performClick()
-        compose.runOnIdle { assertEquals(listOf("a" to false, "b" to true), confirmations) }
+        compose.runOnIdle { session.importNumbers(listOf("8000P1"), warnings::add, review = false) }
+        compose.runOnIdle { assertTrue(!session.dial.imported) }
+        text(R.string.call).performClick()
+        compose.runOnIdle { assertEquals(listOf("8000P1"), requests) }
+        text(R.string.review_call).assertDoesNotExist()
     }
 
     @Test fun disabledSystemLineDoesNotCallEvenWhenRegistered() {
@@ -639,6 +654,27 @@ class DialerTest {
         compose.runOnIdle { phone = phone.copy(mwiError = null, voicemail = VoicemailState(false, 0)) }
         text(R.string.mwi_none).assertIsDisplayed()
         text(R.string.mwi_manual).assertDoesNotExist()
+    }
+
+    @Test fun voicemailPostDialDialsWithoutApproval() {
+        phone = phone.copy(account = checkNotNull(phone.account).copy(voicemail = "8000P12W34#"))
+        render()
+        compose.onNodeWithContentDescription(label(R.string.voicemail), substring = true).performClick()
+        compose.runOnIdle { assertEquals(listOf("8000P12W34#"), requests) }
+        text(R.string.review_call).assertDoesNotExist()
+        text(R.string.post_dial_warning).assertDoesNotExist()
+    }
+
+    @Test fun voicemailSavesPostDialSequence() {
+        render()
+        action(R.string.settings).performClick()
+        text(R.string.edit_account).performScrollTo().performClick()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label(R.string.voicemail)))
+        text(R.string.voicemail).performClick()
+        compose.onNode(hasText(label(R.string.mailbox_number)) and hasSetTextAction())
+            .performScrollTo().performTextReplacement("8000P12W34#")
+        text(R.string.save).performClick()
+        compose.runOnIdle { assertEquals("8000P12W34#", saved?.voicemail) }
     }
 
     @Test fun tlsServerNotificationsHideTheSubscriptionUser() {

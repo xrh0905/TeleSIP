@@ -48,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -80,30 +79,27 @@ import io.github.xrh0905.telesip.platform.SimActivity
 internal class DialInput {
     val state = TextFieldState()
     val text get() = state.text.toString()
-    private var reviewRequired by mutableStateOf(false)
-    val imported get() = reviewRequired && state.text.isNotEmpty()
+    private var external by mutableStateOf<String?>(null)
+    val imported get() = external != null && state.text.toString() == external
     val target by derivedStateOf { runCatching { parseDial(text) }.getOrNull() }
     val hasSuffix get() = !target?.postDial.isNullOrEmpty()
 
-    // Keyboard edits can originate in the clipboard or an input method.
-    fun requireReview() {
-        reviewRequired = true
-    }
+    /** External app dial requests still require review; edits and pasted replacements do not. */
+    fun loadExternal(number: String) = load(number, review = true)
 
-    fun loadExternal(number: String) {
-        requireReview()
+    fun load(number: String, review: Boolean = false) {
+        external = if (review) number else null
         state.setTextAndPlaceCursorAtEnd(number)
         state.undoState.clearHistory()
     }
 
     fun clear() {
-        reviewRequired = false
+        external = null
         state.clearText()
         state.undoState.clearHistory()
     }
 
     fun insert(digit: Char) {
-        if (state.text.isEmpty()) reviewRequired = false
         state.edit {
             if (length >= 1024 && selection.collapsed) return@edit
             val start = selection.min
@@ -403,8 +399,7 @@ internal fun NumberEntry(input: DialInput, formatter: DialFormatter? = rememberD
             inputTransformation = InputTransformation {
                 if (length > 1024 || asCharSequence().any(Char::isISOControl)) revertAllChanges()
             },
-            modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) input.requireReview() }
-                .semantics { contentDescription = label },
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
             textStyle = MaterialTheme.typography.headlineMedium.copy(
                 color = colors.onSurface,
                 textAlign = TextAlign.Center,

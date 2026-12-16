@@ -11,8 +11,8 @@
     <string name="no_system_history">Could not open the system call log. Check recent calls in your phone app.</string>
     <string name="history_unavailable">Call log unavailable</string>
     <string name="history_empty">No recent calls</string>
-    <string name="history_preview">All lines · Tap a call to preview its number in TeleSIP.</string>
-    <string name="preview_in_dialer">Preview in TeleSIP dial pad</string>
+    <string name="history_preview">All lines · Tap a call to fill its number into the TeleSIP dial pad.</string>
+    <string name="preview_in_dialer">Fill into TeleSIP dial pad</string>
     <string name="history_line">%1$s · %2$s</string>
     <string name="refresh_history">Refresh</string>
     <string name="today">Today</string>
@@ -48,11 +48,7 @@
     <string name="review_call">Confirm call</string>
     <string name="via">Using %1$s</string>
     <string name="post_dial">Includes digits to send after pickup</string>
-    <string name="post_dial_warning">Extra keys start after pickup. P pauses for 2 seconds. W waits for confirmation. If the phone app shows no prompt, return to TeleSIP. The phone app may see the remaining keys, so enter PINs manually.</string>
-    <string name="send_digits">Send the remaining keys?</string>
-    <string name="wait_message">The call with %1$s is waiting for your confirmation. Canceling the keys keeps the call connected.</string>
-    <string name="send">Send</string>
-    <string name="cancel_remaining">Cancel keys</string>
+    <string name="post_dial_warning">Extra keys start after pickup. P pauses for 2 seconds. W waits for confirmation without a timeout. Confirmation is available only in the phone app. Declining, entering a key manually, or hanging up cancels the remaining keys. The phone app may see the remaining keys, so enter PINs manually.</string>
     <string name="pause">Insert a two-second pause</string>
     <string name="wait">Wait for confirmation</string>
     <string name="plus">Insert a plus sign</string>
@@ -206,6 +202,6 @@
     <string name="invalid_port">Use a port from 1 to 65535 or leave it blank.</string>
     <string name="invalid_route">Enter a full SIP URI beginning with sip: or sips:</string>
     <string name="invalid_stun">Check the STUN or TURN address and scheme.</string>
-    <string name="invalid_voicemail">Enter a number or SIP address without extra keys.</string>
+    <string name="invalid_voicemail">Enter a valid number or SIP address.</string>
     <string name="invalid_field">Check this entry for invalid characters or length.</string>
 </resources>

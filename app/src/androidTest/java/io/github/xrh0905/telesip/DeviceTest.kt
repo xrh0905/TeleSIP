@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.telecom.Connection
@@ -476,7 +477,7 @@ class DeviceTest {
         assertEquals(LineStatus.ENABLED, state.line)
         val test = args.getString("scenario", "register")
         val handover = test in setOf("handover", "heldHandover", "rapidHandover")
-        val inbound = test in setOf("incoming", "decline", "locked", "recoveryIncoming", "quiet", "named", "anonymous")
+        val inbound = test in setOf("incoming", "decline", "locked", "recoveryIncoming", "quiet", "named", "anonymous", "deflect")
         try {
             if (test in setOf("codec", "quiet", "named", "anonymous", "actions")) verifyLine()
             if (test == "quiet" || test == "codec" && target == "9020") {
@@ -611,6 +612,19 @@ class DeviceTest {
                 if (test == "decline") {
                     shell("input keyevent KEYCODE_ENDCALL")
                     await("declined") { state.calls == 0 }
+                    assertFalse(events.any { it.first == "established" })
+                    return
+                }
+                if (test == "deflect") {
+                    val id = events.last { it.first == "incoming" }.second
+                    main {
+                        val c = checkNotNull(controller.calls.connection(id))
+                        assertTrue(c.connectionCapabilities and Connection.CAPABILITY_SUPPORT_DEFLECT != 0)
+                        c.onDeflect(Uri.parse("http://invalid"))
+                        assertEquals(Connection.STATE_RINGING, c.state)
+                        c.onDeflect(Uri.parse("tel:7001"))
+                    }
+                    await("deflected") { state.calls == 0 && closed.size > alreadyClosed }
                     assertFalse(events.any { it.first == "established" })
                     return
                 }
@@ -804,7 +818,9 @@ class DeviceTest {
                 await("second media") { "mediaReady" to second in events }
                 assertEquals(2, state.calls)
                 if (test == "swap") {
-                    await("only second post-dial ready") { state.waiting.keys == setOf(second) }
+                    await("only second post-dial ready") {
+                        ("postDialWait" to second) in events && ("postDialWait" to id) !in events
+                    }
                 }
                 main {
                     val call = checkNotNull(controller.calls.connection(second))
@@ -813,15 +829,15 @@ class DeviceTest {
                 }
                 SystemClock.sleep(350)
                 if (test == "swap") {
-                    assertTrue(state.waiting.isEmpty())
+                    assertTrue(("postDialClear" to second) in events)
                     main { checkNotNull(controller.calls.connection(second)).onHold() }
                     await("hold second") { "held" to second in events }
                     main { checkNotNull(controller.calls.connection(id)).onUnhold() }
                     await("first resumed") { "resumed" to id in events }
                     await("first ready again") { events.count { it == ("mediaReady" to id) } >= 2 }
-                    await("first post-dial ready") { state.waiting.keys == setOf(id) }
+                    await("first post-dial ready") { ("postDialWait" to id) in events }
                     main { checkNotNull(controller.calls.connection(id)).onPostDialContinue(true) }
-                    await("first post-dial confirmed") { state.waiting.isEmpty() }
+                    await("first post-dial confirmed") { ("postDialClear" to id) in events }
                     SystemClock.sleep(1000)
                     main {
                         checkNotNull(controller.calls.connection(second)).onDisconnect()
@@ -829,7 +845,10 @@ class DeviceTest {
                     }
                     await("both calls released") { state.calls == 0 && closed.size == 2 && byeResults.size == 2 }
                     assertTrue(byeResults.all { it in 200..299 })
-                    assertTrue(state.waiting.isEmpty())
+                    assertEquals(
+                        events.count { it.first == "postDialWait" },
+                        events.count { it.first == "postDialClear" },
+                    )
                     return
                 }
                 main { checkNotNull(controller.calls.connection(second)).onDisconnect() }
@@ -844,9 +863,9 @@ class DeviceTest {
             }
             if (test == "postdial" || test == "early") {
                 if (test == "early") assertTrue("progress" to id in events)
-                await("wait", 15) { id in state.waiting }
-                main { controller.postDial(id, true) }
-                await("continue") { state.waiting.isEmpty() }
+                await("wait", 15) { ("postDialWait" to id) in events }
+                main { checkNotNull(controller.calls.connection(id)).onPostDialContinue(true) }
+                await("continue") { ("postDialClear" to id) in events }
             }
             if (test == "keypad") {
                 main {

@@ -6,7 +6,7 @@ param(
     [switch]$Install,
     [switch]$Provision,
     [hashtable]$Account,
-    [ValidateSet('smoke','register','audio','incoming','call','stopDuringCall','postdial','reject','two','mwi','bye','echo','demand','restart','network','early','busy','cancel','decline','locked','renew','standby','swap','retryAfter','recoveryIncoming','keypad','resubscribe','holdRefused','holdInvalid','rtpClock','quality','mwiRefresh','handover','heldHandover','rapidHandover','dropout','noMedia','quiet','named','anonymous','actions','codec')]
+    [ValidateSet('smoke','register','audio','incoming','call','stopDuringCall','postdial','reject','two','mwi','bye','echo','demand','restart','network','early','busy','cancel','decline','deflect','locked','renew','standby','swap','retryAfter','recoveryIncoming','keypad','resubscribe','holdRefused','holdInvalid','rtpClock','quality','mwiRefresh','handover','heldHandover','rapidHandover','dropout','noMedia','quiet','named','anonymous','actions','codec')]
     [string]$Scenario = 'smoke',
     [string]$Destination
 )
@@ -52,7 +52,7 @@ if ($Provision) {
 if ($Scenario -eq 'smoke') {
     Invoke-DeviceCase openDialer @()
 } else {
-    if ($Scenario -notin 'register','incoming','reject','mwi','mwiRefresh','restart','network','decline','locked','renew','standby','retryAfter','recoveryIncoming','resubscribe','named','anonymous','quiet','actions') {
+    if ($Scenario -notin 'register','incoming','reject','mwi','mwiRefresh','restart','network','decline','deflect','locked','renew','standby','retryAfter','recoveryIncoming','resubscribe','named','anonymous','quiet','actions') {
         if (!$Destination) { throw 'A test destination is required.' }
         $Destination | & $adb -s $Serial shell -T "run-as $pkg sh -c 'cat > files/test-call'"
     }

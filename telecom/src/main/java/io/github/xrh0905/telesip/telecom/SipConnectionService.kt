@@ -45,6 +45,7 @@ class SipConnectionService : ConnectionService() {
 interface CallControls {
     fun answer()
     fun end(cause: Int)
+    fun deflect(address: Uri)
     fun hold(held: Boolean)
     fun keyPressed(key: Char?)
     fun mute(muted: Boolean)
@@ -72,7 +73,8 @@ class SipConnection(
                 setCallerDisplayName(callerName, TelecomManager.PRESENTATION_ALLOWED)
         }
         setAudioModeIsVoip(true)
-        connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_MUTE
+        connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_MUTE or
+            (if (incoming) CAPABILITY_SUPPORT_DEFLECT else 0)
         setInitializing()
         if (incoming) setRinging() else setDialing()
     }
@@ -129,6 +131,7 @@ class SipConnection(
     override fun onReject(replyMessage: String?) = onReject()
     override fun onAbort() = controls.end(DisconnectCause.CANCELED)
     override fun onDisconnect() = controls.end(DisconnectCause.LOCAL)
+    override fun onDeflect(address: Uri) = controls.deflect(address)
     override fun onHold() = controls.hold(true)
     override fun onUnhold() = controls.hold(false)
     override fun onPlayDtmfTone(c: Char) = controls.keyPressed(c)

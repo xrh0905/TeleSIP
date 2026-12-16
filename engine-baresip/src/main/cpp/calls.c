@@ -391,6 +391,26 @@ static void report_quality(struct ts_call *s)
     emit(s, "quality", secure ? 1 : 0, value);
 }
 
+static bool target_uri(const char *uri)
+{
+    if (!uri || !*uri || strlen(uri) > 1024) return false;
+    return (!strncmp(uri, "sip:", 4) || !strncmp(uri, "sips:", 5)) &&
+           !strpbrk(uri, " \t\r\n<>\"\\");
+}
+
+static int deflect_call(struct ts_call *s, const char *uri)
+{
+    if (!s->call) return ENOENT;
+    if (!s->engine->online) return ENETDOWN;
+    if (s->established || call_state(s->call) != CALL_STATE_INCOMING) return EBUSY;
+    if (!target_uri(uri)) return EINVAL;
+    // RFC 3261 call deflection: reply 302 with the new Contact target while
+    // the incoming dialog is still ringing. The caller retries there.
+    ua_hangupf(s->engine->ua, s->call, 302, "Moved Temporarily",
+               "Contact: <%s>\r\nContent-Length: 0\r\n\r\n", uri);
+    return 0;
+}
+
 static int dial(struct ts_engine *e, const struct ts_command *cmd)
 {
     if (!e->online) return ENETDOWN;
@@ -442,6 +462,7 @@ int ts_call_command(struct ts_engine *e, const struct ts_command *cmd)
     }
 #endif
     if (!strcmp(cmd->name, "answer")) return ua_answer(e->ua, s->call, VIDMODE_OFF);
+    if (!strcmp(cmd->name, "deflect")) return deflect_call(s, cmd->value);
     if (!strcmp(cmd->name, "hold")) return request_hold(s, enable);
     if (!strcmp(cmd->name, "digit")) return queue_digit(s, cmd->value);
     if (!strcmp(cmd->name, "reject")) {

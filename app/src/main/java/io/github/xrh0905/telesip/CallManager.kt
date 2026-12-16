@@ -153,7 +153,6 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         }
     }
 
-    internal fun confirm(id: String, proceed: Boolean) { live[id]?.confirm(proceed) }
     internal fun networkChanged(available: Boolean) {
         live.values.forEach { it.networkChanged(available) }
     }
@@ -188,6 +187,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             private set
         private var timeout: (() -> Unit)? = null
         private var holdTimeout: (() -> Unit)? = null
+        private var deflecting = false
         private var tone: ToneGenerator? = null
         private var nextDisconnect: Int? = null
         private var sipStarted = incoming
@@ -351,6 +351,40 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             update()
         }
 
+        private fun actionTarget(address: Uri): String? {
+            val scheme = address.scheme?.lowercase()
+            if (scheme != null && scheme !in setOf("tel", "sip", "sips")) {
+                owner.show(R.string.runtime_dial)
+                return null
+            }
+            val target = runCatching { parseDial(address.toString()) }.getOrNull()
+            if (target == null || target.postDial.isNotEmpty()) {
+                owner.show(R.string.runtime_dial)
+                return null
+            }
+            if (!owner.safeDestination(target)) return null
+            val account = state.account
+            if (account == null) {
+                owner.show(R.string.runtime_line)
+                return null
+            }
+            return target.address(account)
+        }
+
+        override fun deflect(address: Uri) {
+            if (deflecting || !session.incoming || session.phase != CallPhase.RINGING) return
+            val target = actionTarget(address) ?: return
+            deflecting = true
+            nextDisconnect = DisconnectCause.REJECTED
+            if (!owner.send(SipCommand.Deflect(id, target))) {
+                deflecting = false
+                nextDisconnect = null
+                owner.show(R.string.runtime_call)
+                return
+            }
+            limit(5_000)
+        }
+
         override fun hold(held: Boolean) {
             session.requestHold(held)?.let(::sendHold)
         }
@@ -386,12 +420,12 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         override fun confirm(proceed: Boolean) = session.tones.confirm(proceed)
         override fun next(key: Char) { connection?.setNextPostDialChar(key) }
         override fun waiting(remaining: String?) {
-            val entries = state.waiting.toMutableMap()
-            if (remaining == null) entries.remove(id) else {
-                entries[id] = display.schemeSpecificPart
+            if (remaining == null) {
+                owner.diagnostics?.invoke("postDialClear", id, 0, "")
+            } else {
                 connection?.setPostDialWait(remaining)
+                owner.diagnostics?.invoke("postDialWait", id, 0, "")
             }
-            owner.current = state.copy(waiting = entries)
         }
 
         override fun keyPressed(key: Char?) {

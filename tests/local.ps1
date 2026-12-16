@@ -141,6 +141,8 @@ try {
         }
         $account.username='inbound'
         Invoke-LocalCase decline -Provision
+        Invoke-LocalCase deflect
+        if (!(Select-String -Path $out -Pattern '^PASS deflect sip:7001@10\.0\.2\.2:15088;transport=udp$' -Quiet)) { throw 'Deflect Contact header missing.' }
         Invoke-LocalCase incoming
         if ($Extended) {
             Invoke-LocalCase locked

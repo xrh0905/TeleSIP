@@ -44,7 +44,6 @@ data class PhoneState(
     val running: Boolean = false,
     val voicemail: VoicemailState = VoicemailState(),
     val mwiError: Int? = null,
-    val waiting: Map<String, String> = emptyMap(),
     val calls: Int = 0,
     val reconnecting: Boolean = false,
     val sim: SimActivity = SimActivity.UNKNOWN,
@@ -293,8 +292,6 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
         reconcile()
         return true
     }
-
-    fun postDial(id: String, proceed: Boolean) { calls.confirm(id, proceed) }
 
     internal fun cancelPending() {
         pending = null

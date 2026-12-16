@@ -11,8 +11,8 @@
     <string name="no_system_history">无法打开系统通话记录，请在系统电话应用中查看。</string>
     <string name="history_unavailable">暂时无法读取通话记录</string>
     <string name="history_empty">暂无通话记录</string>
-    <string name="history_preview">全部线路 · 点按记录，在 TeleSIP 拨号盘预览号码。</string>
-    <string name="preview_in_dialer">在 TeleSIP 拨号盘预览</string>
+    <string name="history_preview">全部线路 · 点按记录，将号码填入 TeleSIP 拨号盘。</string>
+    <string name="preview_in_dialer">填入 TeleSIP 拨号盘</string>
     <string name="history_line">%1$s · %2$s</string>
     <string name="refresh_history">刷新</string>
     <string name="today">今天</string>
@@ -48,11 +48,7 @@
     <string name="review_call">确认呼出</string>
     <string name="via">使用线路 %1$s</string>
     <string name="post_dial">包含接通后发送的按键</string>
-    <string name="post_dial_warning">接通后开始后拨。每个 P 暂停 2 秒，W 等待确认。若系统电话应用未显示确认提示，请回到 TeleSIP 操作。系统电话应用可能看到剩余按键，请手动输入 PIN 码。</string>
-    <string name="send_digits">发送剩余按键？</string>
-    <string name="wait_message">与 %1$s 的通话正在等待确认。取消发送不会挂断电话。</string>
-    <string name="send">发送</string>
-    <string name="cancel_remaining">取消发送</string>
+    <string name="post_dial_warning">接通后开始后拨。每个 P 暂停 2 秒，W 等待确认且不自动超时。确认入口仅在系统电话应用；拒绝、手动按键或挂断会取消剩余序列。系统电话应用可能看到剩余按键，请手动输入 PIN 码。</string>
     <string name="pause">插入 2 秒暂停</string>
     <string name="wait">等待用户确认</string>
     <string name="plus">插入加号</string>
@@ -206,6 +202,6 @@
     <string name="invalid_port">端口范围为 1 到 65535，也可留空。</string>
     <string name="invalid_route">请输入以 sip: 或 sips: 开头的完整地址</string>
     <string name="invalid_stun">请检查 STUN 或 TURN 地址与协议</string>
-    <string name="invalid_voicemail">请输入不含后拨按键的号码或 SIP 地址</string>
+    <string name="invalid_voicemail">请输入有效的号码或 SIP 地址</string>
     <string name="invalid_field">请检查字符和长度</string>
 </resources>

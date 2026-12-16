@@ -129,7 +129,10 @@ class CoreTest {
         assertEquals(cfg, Account.from(cfg.values()))
         assertFalse(cfg.toString().contains(cfg.password))
         assertEquals("port", cfg.copy(port = "65536").validate())
-        assertEquals("voicemail", cfg.copy(voicemail = "88P234").validate())
+        val mailbox = cfg.copy(voicemail = "88P234W5#")
+        assertNull(mailbox.validate())
+        assertEquals(mailbox, Account.from(mailbox.values()))
+        assertEquals("voicemail", cfg.copy(voicemail = "sip:@host").validate())
         assertEquals("proxy", cfg.copy(proxy = "sip:host\r\n").validate())
         assertEquals("server", cfg.copy(server = "bad host").validate())
         assertEquals("stunServer", cfg.copy(nat = "turn").validate())
@@ -282,6 +285,43 @@ class CoreTest {
         time.advance(10)
         assertEquals("", sink.digits())
         assertTrue(c.canSend)
+    }
+
+    @Test fun waitHasNoTimeoutAndFollowsCallLifecycle() {
+        val c = call("W3").apply { establish(); mediaReady() }
+        time.advance(1)
+        assertEquals("3", sink.wait)
+        time.advance(10 * 60_000)
+        assertEquals("3", sink.wait)
+        assertEquals("", sink.digits())
+        c.remoteHold(true)
+        time.advance(10 * 60_000)
+        assertEquals("3", sink.wait)
+        c.remoteHold(false)
+        c.mediaReady()
+        time.advance(10 * 60_000)
+        assertEquals("3", sink.wait)
+        c.tones.confirm(true)
+        time.advance(1)
+        assertEquals("3", sink.digits())
+        assertNull(sink.wait)
+    }
+
+    @Test fun waitClearsOnManualKeyOrCallEnd() {
+        val a = call("W3").apply { establish(); mediaReady() }
+        time.advance(1)
+        assertEquals("3", sink.wait)
+        a.tones.manual('9')
+        assertNull(sink.wait)
+        assertEquals("9", sink.digits())
+        val other = Sink(time)
+        val b = call("W4", other, "2").apply { establish(); mediaReady() }
+        time.advance(1)
+        assertEquals("4", other.wait)
+        assertTrue(b.terminate())
+        assertNull(other.wait)
+        time.advance(120_000)
+        assertEquals("", other.digits())
     }
 
     @Test fun remoteHoldAndFocusLossStopTimers() {

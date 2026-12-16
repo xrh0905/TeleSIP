@@ -236,6 +236,12 @@ public final class LocalPeer implements SipListener {
             // Retransmitted final responses must not schedule extra calls.
             if (!sessions.remove(id, media)) return;
             media.close();
+            if (response.getStatusCode() == 302) {
+                ContactHeader contact = (ContactHeader)response.getHeader(ContactHeader.NAME);
+                String redirected = contact == null ? "" : contact.getAddress().getURI().toString();
+                String expected = "sip:7001@10.0.2.2:15088;transport=udp";
+                System.out.println((expected.equals(redirected) ? "PASS" : "FAIL") + " deflect " + redirected);
+            }
             if (quietFirst && response.getStatusCode() == 486 && invitations.get(plan.user) == plan) {
                 plan.secondPending = true;
                 System.out.println("PASS quiet 486");
