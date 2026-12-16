@@ -21,11 +21,18 @@ function Wait-LabState([scriptblock]$Ready, [string]$Label, [int]$Seconds=60) {
     } while ($true)
 }
 function Read-LabScreen {
-    Invoke-LabDevice shell uiautomator dump $dump | Out-Null
     # Pull the XML so Windows console encoding cannot corrupt non-ASCII UI text.
     $local = Join-Path ([IO.Path]::GetTempPath()) "telesip-lifecycle-$Serial.xml"
-    Invoke-LabDevice pull $dump $local | Out-Null
-    [xml][IO.File]::ReadAllText($local, [Text.Encoding]::UTF8)
+    for ($attempt = 0; $attempt -lt 5; ++$attempt) {
+        Invoke-LabDevice shell uiautomator dump $dump | Out-Null
+        Invoke-LabDevice pull $dump $local 2>$null | Out-Null
+        try {
+            $xml = [xml][IO.File]::ReadAllText($local, [Text.Encoding]::UTF8)
+            if ($xml.DocumentElement -and $xml.DocumentElement.Name -eq 'hierarchy') { return $xml }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'Could not read TeleSIP UI hierarchy.'
 }
 function Select-LabItem([string]$Name, [switch]$Tap) {
     $deadline = (Get-Date).AddSeconds(30)
@@ -45,6 +52,8 @@ function Select-LabItem([string]$Name, [switch]$Tap) {
     } while ($true)
 }
 function Open-LabSettings {
+    Invoke-LabDevice shell input keyevent KEYCODE_WAKEUP
+    Invoke-LabDevice shell wm dismiss-keyguard
     Invoke-LabDevice shell am start -W -n "$pkg/.ui.MainActivity" | Out-Null
     $view = Read-LabScreen
     if (!$view.SelectSingleNode("//*[@package='$pkg' and @text='System line']")) { Select-LabItem 'Settings' -Tap }
