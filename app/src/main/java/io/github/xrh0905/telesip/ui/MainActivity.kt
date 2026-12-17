@@ -106,7 +106,7 @@ internal class UiSession : ViewModel() {
     }
 
     fun receiveIntent(intent: Intent, warn: (Int) -> Unit) {
-        if (intent.action != Intent.ACTION_DIAL) return
+        if (intent.action != Intent.ACTION_DIAL && intent.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
         // Preserve SIP parameter escaping, including an encoded '#' in a SIP user.
         val address = when (uri.scheme?.lowercase()) {
@@ -250,7 +250,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun acceptIntent(intent: Intent) {
-        if (intent.action != Intent.ACTION_DIAL) return
+        if (intent.action != Intent.ACTION_DIAL && intent.action != Intent.ACTION_VIEW) return
         setIntent(Intent(this, MainActivity::class.java))
         ui.receiveIntent(intent, ::message)
     }

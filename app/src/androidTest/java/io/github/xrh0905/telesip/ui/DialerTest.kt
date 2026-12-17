@@ -381,6 +381,42 @@ class DialerTest {
         text(R.string.review_before_call).assertDoesNotExist()
     }
 
+    @Test fun browserTelAndSipLinksLoadNumberForReview() {
+        session.receiveIntent(
+            Intent(Intent.ACTION_VIEW, Uri.parse("tel:%2B10086%2C12")).addCategory(Intent.CATEGORY_BROWSABLE),
+            warnings::add,
+        )
+        render()
+        compose.runOnIdle {
+            assertEquals("+10086,12", session.dial.text)
+            assertTrue(session.dial.imported)
+        }
+        text(R.string.call).performClick()
+        text(R.string.review_call).assertIsDisplayed()
+        dialogAction(R.string.cancel).performClick()
+        compose.runOnIdle { assertTrue(requests.isEmpty()) }
+
+        compose.runOnIdle { session.dial.clear() }
+        session.receiveIntent(
+            Intent(Intent.ACTION_VIEW, Uri.parse("sip:alice@pbx.invalid;transport=tcp"))
+                .addCategory(Intent.CATEGORY_BROWSABLE),
+            warnings::add,
+        )
+        compose.runOnIdle {
+            assertEquals("sip:alice@pbx.invalid;transport=tcp", session.dial.text)
+            assertTrue(session.dial.imported)
+        }
+    }
+
+    @Test fun viewIntentWithUnsupportedSchemeOrActionIsIgnored() {
+        session.receiveIntent(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.invalid/7000")), warnings::add)
+        session.receiveIntent(Intent(Intent.ACTION_MAIN, Uri.parse("tel:7000")), warnings::add)
+        compose.runOnIdle {
+            assertEquals("", session.dial.text)
+            assertTrue(warnings.isEmpty())
+        }
+    }
+
     @Test fun replacingExternalNumberWithManualTextClearsReview() {
         session.receiveIntent(Intent(Intent.ACTION_DIAL, Uri.parse("tel:7000")), warnings::add)
         render()

@@ -34,7 +34,17 @@ if ($ref) {
 $asset = 'release/TeleSIP.apk'
 $title = "TeleSIP $tag"
 if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
-$changes = if ($tag -ceq 'v0.1.4') {
+$changes = if ($tag -ceq 'v0.1.5') {
+    @"
+### 网页电话链接
+
+- 注册 tel:、sip:、sips: 的浏览器链接入口（ACTION_VIEW + BROWSABLE），网页中的电话链接可选择由 TeleSIP 打开并跳转到拨号盘。
+- 浏览器传入的号码按 URI 解码后填入拨号盘，并沿用外部来源确认流程：确认后才会呼出，网页不能直接发起通话。
+- 浏览器打开这类链接时，Android 可能在系统拨号盘与 TeleSIP 之间显示选择器，由用户选择或设为默认。
+
+可从 v0.1.0、v0.1.1、v0.1.2、v0.1.3 或 v0.1.4 正式版直接覆盖升级。无需清除数据或重新填写账户。
+"@
+} elseif ($tag -ceq 'v0.1.4') {
     @"
 ### 拨号与后拨
 
