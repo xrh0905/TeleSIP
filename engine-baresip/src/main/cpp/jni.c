@@ -1,5 +1,7 @@
 #include "bridge.h"
+#include "android_video.h"
 
+#include <android/native_window_jni.h>
 #include <errno.h>
 #include <jni.h>
 #include <pthread.h>
@@ -157,6 +159,7 @@ static void *worker(void *arg)
     bool attached = rc == JNI_OK;
     if (attached) {
         b->env = env;
+        ts_surface_store_clear();
         rc = ts_run(b, b->wake_fd, b->dir, b->options);
         if (rc) ts_emit(b, "error", NULL, -rc, "start");
     }
@@ -232,6 +235,28 @@ JNIEXPORT jint JNICALL Java_io_github_xrh0905_telesip_engine_NativeSip_start(
     }
     if (err) release(env, b);
     return err;
+}
+
+JNIEXPORT jint JNICALL Java_io_github_xrh0905_telesip_engine_NativeSip_nativeSetSurface(
+    JNIEnv *env, jobject owner, jstring jid, jint kind, jobject surface)
+{
+    (void)owner;
+    if (!jid || kind < TS_SURFACE_DISPLAY || kind > TS_SURFACE_PREVIEW)
+        return EINVAL;
+    jsize length = (*env)->GetStringUTFLength(env, jid);
+    if (length <= 0 || length >= TS_ID_SIZE) return EINVAL;
+    char id[TS_ID_SIZE];
+    (*env)->GetStringUTFRegion(env, jid, 0, (*env)->GetStringLength(env, jid), id);
+    ANativeWindow *window = NULL;
+    if (surface) {
+        window = ANativeWindow_fromSurface(env, surface);
+        if (!window) return ENOMEM;
+    }
+    // Takes ownership of the reference; a NULL window records an explicit
+    // surface removal. The following "surface" command applies it on the
+    // engine thread.
+    ts_surface_store_put(id, kind, window);
+    return 0;
 }
 
 JNIEXPORT jint JNICALL Java_io_github_xrh0905_telesip_engine_NativeSip_command(

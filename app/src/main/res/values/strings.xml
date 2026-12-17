@@ -37,6 +37,7 @@
     <string name="save">Save</string>
     <string name="retry">Retry</string>
     <string name="call">Call</string>
+    <string name="video_call">Video call</string>
     <string name="contacts">Choose a phone number</string>
     <string name="no_contacts">No contact picker is available on this device.</string>
     <string name="no_number">Could not read a phone number from this contact.</string>
@@ -113,6 +114,8 @@
     <string name="access_needed">Allow access to %1$s</string>
     <string name="microphone">Microphone</string>
     <string name="mic_access">Lets the other party hear you during calls.</string>
+    <string name="camera">Camera</string>
+    <string name="camera_access">Lets the other party see you during video calls.</string>
     <string name="phone">Phone calls</string>
     <string name="call_access">Places calls through Android’s phone app.</string>
     <string name="line_check">Phone numbers</string>
@@ -176,6 +179,8 @@
     <string name="remote_tones_detail">Play received DTMF events locally without sending them back.</string>
     <string name="codecs">Audio codecs</string>
     <string name="codecs_detail">Select at least one. Higher entries are preferred.</string>
+    <string name="video_calling">Video calling</string>
+    <string name="video_calling_detail">Allow outgoing video calls and answer incoming calls with video.</string>
     <string name="raise_codec">Move %1$s up</string>
     <string name="lower_codec">Move %1$s down</string>
     <string name="voicemail">Voicemail</string>

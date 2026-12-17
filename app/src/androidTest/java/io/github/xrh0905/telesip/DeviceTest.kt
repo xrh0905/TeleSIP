@@ -127,6 +127,38 @@ class DeviceTest {
         }
     }
 
+    @Test fun phoneLineVideoCapabilityDefaultsOffAndMigrates() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("system") == "yes" &&
+            Build.HARDWARE in listOf("ranchu", "goldfish"))
+        if (Build.VERSION.SDK_INT < 35) return
+        val tm = checkNotNull(app.getSystemService(TelecomManager::class.java))
+        val color = app.getColor(R.color.launcher_background)
+        val id = UUID.randomUUID().toString()
+        fun line(video: Boolean?) = if (video == null) {
+            PhoneLine(app, id, "Studio", "Reception", color)
+        } else {
+            PhoneLine(app, id, "Studio", "Reception", color, video)
+        }
+        val videoCaps = PhoneAccount.CAPABILITY_VIDEO_CALLING or
+            PhoneAccount.CAPABILITY_SUPPORTS_VIDEO_CALLING
+        val off = line(null)
+        try {
+            off.register()
+            val before = checkNotNull(tm.getPhoneAccount(off.handle))
+            assertEquals(0, before.capabilities and videoCaps)
+            val on = line(true)
+            on.ensureRegistered()
+            val enabled = checkNotNull(tm.getPhoneAccount(on.handle))
+            assertEquals(videoCaps, enabled.capabilities and videoCaps)
+            val offAgain = line(null)
+            offAgain.ensureRegistered()
+            val disabled = checkNotNull(tm.getPhoneAccount(offAgain.handle))
+            assertEquals(0, disabled.capabilities and videoCaps)
+        } finally {
+            off.unregister()
+        }
+    }
+
     @Test fun restrictedHistory() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("system") == "yes" && Build.HARDWARE in listOf("ranchu", "goldfish"))

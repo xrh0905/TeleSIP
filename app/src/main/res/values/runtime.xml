@@ -11,6 +11,10 @@
     <string name="media_answer">Answering</string>
     <string name="media_early">Early media</string>
     <string name="media_dial">Calling</string>
+    <string name="media_video_both">Video call</string>
+    <string name="media_video_send">Sending video</string>
+    <string name="media_video_receive">Receiving video</string>
+    <string name="media_video_audio_only">Audio only</string>
     <string name="media_index">Call %1$d · %2$s</string>
     <string name="media_metrics">Loss ↓ %1$s  ↑ %2$s · RTT %3$s\nJitter ↓ %4$s  ↑ %5$s · %6$s</string>
     <string name="runtime_bye">The server did not confirm hang-up (%1$d). The remote call may still be active.</string>
@@ -54,5 +58,7 @@
     <string name="runtime_off">Not registered</string>
     <string name="runtime_network">Waiting for a network</string>
     <string name="runtime_microphone">Microphone unavailable. Check the app permissions.</string>
+    <string name="runtime_camera">Camera unavailable. Check the app permissions.</string>
+    <string name="runtime_video_downgrade">Could not switch the call to audio only.</string>
     <string name="runtime_overlap">Another request is in progress.</string>
 </resources>

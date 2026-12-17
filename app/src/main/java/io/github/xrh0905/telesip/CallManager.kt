@@ -1,5 +1,6 @@
 package io.github.xrh0905.telesip
 
+import android.Manifest
 import android.content.Intent
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -9,6 +10,8 @@ import android.telecom.CallEndpoint
 import android.telecom.Connection
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
+import android.telecom.VideoProfile
+import android.view.Surface
 import androidx.core.net.toUri
 import io.github.xrh0905.telesip.core.*
 import io.github.xrh0905.telesip.engine.SipEvent
@@ -24,6 +27,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
     private var focus = false
     private val releases = mutableMapOf<String, () -> Unit>()
     internal val hasMedia get() = live.values.any { it.media && !it.session.terminal }
+    internal val hasVideoTransmit get() = live.values.any { it.transmittingVideo }
     internal fun details(request: Boolean): List<CallDetail> =
         live.values.filter { it.media && !it.session.terminal }.map { it.detail(request) }
     internal fun connection(id: String): SipConnection? = live[id]?.connection
@@ -44,18 +48,23 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         owner.reconcile()
     }
 
-    internal fun place(target: DialTarget) {
+    internal fun place(target: DialTarget, video: Boolean = false) {
         val account = state.account ?: return
         val id = UUID.randomUUID().toString()
         val destination = target.address(account)
         // Telecom supports the sip scheme. Keep SIPS transport protection in the actual INVITE.
         val address = ("sip:" + destination.substringAfter(':')).toUri()
         val display = if (target.isSip) address else Uri.fromParts("tel", target.main, null)
-        val call = ManagedCall(id, false, address, display, destination, target.postDial)
+        val videoEnabled = account.video
+        val videoState = if (video && videoEnabled) VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY
+        val call = ManagedCall(
+            id, false, address, display, destination, target.postDial,
+            videoEnabled = videoEnabled, initialVideoState = videoState,
+        )
         live[id] = call
         update()
         try {
-            checkNotNull(owner.line).place(id, address)
+            checkNotNull(owner.line).place(id, address, videoState)
         } catch (_: RuntimeException) {
             call.finish(DisconnectCause.ERROR)
             owner.show(R.string.runtime_call)
@@ -74,7 +83,7 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         val remote = event.value.substringBefore('\n').substringAfter('<').substringBefore('>').take(1024)
         val identity = remote.substringAfter(':').substringBefore(';').substringBefore('?')
         val user = Uri.decode(identity.substringBefore('@'))
-        val restricted = event.code != 0 || user.isBlank() || user.equals("anonymous", ignoreCase = true)
+        val restricted = (event.code and 1) != 0 || user.isBlank() || user.equals("anonymous", ignoreCase = true)
         val display = when {
             restricted -> Uri.EMPTY
             user.matches(Regex("[+]?[0-9*#]{1,64}")) -> Uri.fromParts("tel", user, null)
@@ -83,17 +92,31 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             else -> Uri.EMPTY
         }
         val name = if (restricted) null else callerLabel(event.value.substringAfter('\n', ""))
-        val call = ManagedCall(event.id, true, display, display, "", "", name, restricted)
+        val videoEnabled = state.account?.video == true
+        val videoState = if ((event.code and 2) != 0 && videoEnabled)
+            VideoProfile.STATE_BIDIRECTIONAL else VideoProfile.STATE_AUDIO_ONLY
+        val call = ManagedCall(
+            event.id, true, display, display, "", "", name, restricted,
+            videoEnabled = videoEnabled, initialVideoState = videoState,
+        )
         live[event.id] = call
         update()
         try {
-            checkNotNull(owner.line).incoming(event.id, display.takeUnless { it == Uri.EMPTY })
+            checkNotNull(owner.line).incoming(event.id, display.takeUnless { it == Uri.EMPTY }, videoState)
         } catch (_: RuntimeException) {
             call.end(DisconnectCause.ERROR)
         }
     }
 
-    override fun create(handle: PhoneAccountHandle?, id: String?, incoming: Boolean, address: Uri?): Connection? {
+    private fun sanitizeVideoState(raw: Int, enabled: Boolean): Int? {
+        if ((raw and VideoProfile.STATE_PAUSED) != 0) return null
+        if (!enabled) return VideoProfile.STATE_AUDIO_ONLY
+        return raw and (VideoProfile.STATE_TX_ENABLED or VideoProfile.STATE_RX_ENABLED)
+    }
+
+    override fun create(
+        handle: PhoneAccountHandle?, id: String?, incoming: Boolean, address: Uri?, videoState: Int
+    ): Connection? {
         owner.diagnostics?.let { diagnostic ->
             val expected = live[id]?.address
             val checks = listOf(handle == owner.line?.handle, id != null, expected != null,
@@ -107,6 +130,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             // A normal system-dialer call on this explicitly selected PhoneAccount.
             else -> {
                 if (address == null || !owner.accepting || live.size >= 2) return null
+                val account = state.account ?: return null
+                val requested = sanitizeVideoState(videoState, account.video) ?: return null
                 val candidate = when (address.scheme) {
                     "tel" -> address.schemeSpecificPart
                     "sip" -> address.toString()
@@ -118,8 +143,10 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                         it.address.scheme == address.scheme &&
                         it.address.schemeSpecificPart == address.schemeSpecificPart }) return null
                 val externalId = UUID.randomUUID().toString()
-                ManagedCall(externalId, false, address, address, target.address(state.account ?: return null), "")
-                    .also { live[externalId] = it; update() }
+                ManagedCall(
+                    externalId, false, address, address, target.address(account), "",
+                    videoEnabled = account.video, initialVideoState = requested,
+                ).also { live[externalId] = it; update() }
             }
         }
         if (call.session.incoming != incoming || call.session.phase != CallPhase.REQUESTED) return null
@@ -179,9 +206,18 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
     private inner class ManagedCall(
         val id: String, incoming: Boolean, val address: Uri, private val display: Uri,
         private val destination: String, suffix: String, private val callerName: String? = null,
-        private val restricted: Boolean = false
+        private val restricted: Boolean = false, private val videoEnabled: Boolean = false,
+        initialVideoState: Int = 0
     ) : CallControls, DialOutput {
         val session = CallSession(id, incoming, PostDial(suffix, this@CallManager, this))
+        var videoState: Int = (if (videoEnabled) initialVideoState else 0) and 3
+            private set
+        var videoDowngraded = false
+            private set
+        private var pendingModifyRequest: Int? = null
+        private var modifyTimeout: (() -> Unit)? = null
+        val transmittingVideo get() = media && !session.terminal && !videoDowngraded &&
+            !session.videoDowngraded && (videoState and VideoProfile.STATE_TX_ENABLED) != 0
         val onDemand = !state.running
         var connection: SipConnection? = null
             private set
@@ -219,7 +255,10 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         var media = false
             private set
 
-        init { limit(15_000) }
+        init {
+            session.setupVideo(videoState)
+            limit(15_000)
+        }
 
         fun networkChanged(available: Boolean) {
             if (session.phase == CallPhase.ACTIVE) recovery.network(available)
@@ -268,7 +307,8 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
         fun detail(request: Boolean): CallDetail {
             if (request) requestQuality()
             return CallDetail(session.phase, session.localHold, session.remoteHold,
-                quality.takeUnless { session.recovering }, session.recovering, srtp)
+                quality.takeUnless { session.recovering }, session.recovering, srtp,
+                videoState, videoDowngraded)
         }
 
         private fun limit(ms: Long) {
@@ -284,13 +324,16 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
 
         fun attach(): Connection? {
             if (!session.attach()) return null
-            val c = SipConnection(this, checkNotNull(owner.line), session.incoming, display, callerName, restricted)
+            val c = SipConnection(
+                this, checkNotNull(owner.line), session.incoming, display, callerName, restricted,
+                videoEnabled, session.videoState,
+            )
             connection = c
             session.focus(focus)
             refreshStatus()
             limit(120_000)
             if (!session.incoming) {
-                if (!startMedia() || !owner.send(SipCommand.Dial(id, destination))) {
+                if (!startMedia() || !owner.send(SipCommand.Dial(id, destination, session.videoState != 0))) {
                     owner.diagnostics?.invoke("dialFailed", id, if (media) 1 else 0, "")
                     finish(DisconnectCause.ERROR)
                     return null
@@ -313,11 +356,76 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             }
         }
 
-        override fun answer() {
+        override fun answer(requestedState: Int) {
             if (!session.answer()) return
+            val requested = if ((requestedState and VideoProfile.STATE_PAUSED) != 0) {
+                VideoProfile.STATE_AUDIO_ONLY
+            } else {
+                requestedState and (VideoProfile.STATE_TX_ENABLED or VideoProfile.STATE_RX_ENABLED)
+            }
+            val offeredVideo = videoEnabled && videoState != VideoProfile.STATE_AUDIO_ONLY
+            var effective = if (offeredVideo) requested else VideoProfile.STATE_AUDIO_ONLY
+            if ((effective and VideoProfile.STATE_TX_ENABLED) != 0 &&
+                !owner.granted(Manifest.permission.CAMERA)) {
+                effective = effective and VideoProfile.STATE_TX_ENABLED.inv() and 3
+            }
+            session.setupVideo(effective)
+            this.videoState = session.videoState
+            connection?.applyVideoState(this.videoState)
             refreshStatus()
             limit(30_000)
-            if (!startMedia() || !owner.send(SipCommand.Answer(id))) end(DisconnectCause.ERROR)
+            if (!startMedia() || !owner.send(SipCommand.Answer(id, effective))) end(DisconnectCause.ERROR)
+        }
+
+        override fun videoModify(from: Int, to: Int) {
+            val current = videoState
+            fun fail(status: Int = Connection.VideoProvider.SESSION_MODIFY_REQUEST_FAIL) {
+                connection?.notifyLocalModifyResult(status, to, current)
+            }
+            if (session.terminal) { fail(); return }
+            if ((to and VideoProfile.STATE_PAUSED) != 0) { fail(); return }
+            if (to != VideoProfile.STATE_AUDIO_ONLY && (from == VideoProfile.STATE_AUDIO_ONLY ||
+                    session.videoDowngraded || videoDowngraded || current == VideoProfile.STATE_AUDIO_ONLY)) {
+                fail()
+                return
+            }
+            if (to != VideoProfile.STATE_AUDIO_ONLY && to != current) { fail(); return }
+            if (to == current) {
+                connection?.notifyLocalModifyResult(
+                    Connection.VideoProvider.SESSION_MODIFY_REQUEST_SUCCESS, to, current)
+                return
+            }
+            if (to != VideoProfile.STATE_AUDIO_ONLY) { fail(); return }
+            if (pendingModifyRequest != null) { fail(); return }
+            pendingModifyRequest = to
+            if (!owner.send(SipCommand.VideoDowngrade(id))) {
+                pendingModifyRequest = null
+                fail()
+                return
+            }
+            modifyTimeout?.invoke()
+            modifyTimeout = schedule(35_000) {
+                val pending = pendingModifyRequest ?: return@schedule
+                pendingModifyRequest = null
+                modifyTimeout = null
+                connection?.notifyLocalModifyResult(
+                    Connection.VideoProvider.SESSION_MODIFY_REQUEST_TIMED_OUT, pending, videoState)
+                refreshStatus()
+            }
+        }
+
+        override fun videoResponse(state: Int) {
+            if (session.terminal || state != VideoProfile.STATE_AUDIO_ONLY) return
+            session.remoteVideoDowngrade()
+            videoState = session.videoState
+            videoDowngraded = session.videoDowngraded
+            connection?.applyVideoState(VideoProfile.STATE_AUDIO_ONLY)
+            refreshStatus()
+        }
+
+        override fun videoSurface(kind: Int, surface: Surface?) {
+            if (session.terminal) return
+            owner.surface(id, kind, surface)
         }
 
         override fun end(cause: Int) {
@@ -340,14 +448,22 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
             updateRecovery()
             timeout?.invoke()
             holdTimeout?.invoke()
+            modifyTimeout?.invoke()
+            modifyTimeout = null
+            pendingModifyRequest = null
             tone?.release()
             tone = null
-            connection?.finish(cause, when {
+            val c = connection
+            connection = null
+            c?.finish(cause, when {
                 mediaTimeout -> app.getString(R.string.media_lost)
                 code >= 300 -> app.getString(R.string.runtime_sip, code)
                 else -> null
             })
-            connection = null
+            if (c != null && videoEnabled && sipStarted) {
+                owner.surface(id, 0, null)
+                owner.surface(id, 1, null)
+            }
             update()
         }
 
@@ -488,6 +604,56 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                 }
                 Signal.REMOTE_HELD -> { session.remoteHold(true); watchMedia(); silence() }
                 Signal.REMOTE_RESUMED -> { session.remoteHold(false); watchMedia() }
+                Signal.VIDEO -> {
+                    session.videoNegotiated(event.code)
+                    videoState = session.videoState
+                    connection?.applyVideoState(event.code)
+                    refreshStatus()
+                }
+                Signal.VIDEO_DOWNGRADE -> {
+                    modifyTimeout?.invoke()
+                    modifyTimeout = null
+                    if (event.code == 0) {
+                        if (!session.localVideoDowngrade()) session.videoNegotiated(VideoProfile.STATE_AUDIO_ONLY)
+                        videoState = session.videoState
+                        videoDowngraded = true
+                        connection?.applyVideoState(VideoProfile.STATE_AUDIO_ONLY)
+                        pendingModifyRequest?.let { pending ->
+                            pendingModifyRequest = null
+                            connection?.notifyLocalModifyResult(
+                                Connection.VideoProvider.SESSION_MODIFY_REQUEST_SUCCESS, pending,
+                                VideoProfile.STATE_AUDIO_ONLY,
+                            )
+                        }
+                    } else {
+                        pendingModifyRequest?.let { pending ->
+                            pendingModifyRequest = null
+                            val status = when {
+                                event.code == -110 -> Connection.VideoProvider.SESSION_MODIFY_REQUEST_TIMED_OUT
+                                event.code in 400..599 -> Connection.VideoProvider.SESSION_MODIFY_REQUEST_REJECTED_BY_REMOTE
+                                else -> Connection.VideoProvider.SESSION_MODIFY_REQUEST_FAIL
+                            }
+                            connection?.notifyLocalModifyResult(status, pending, videoState)
+                            owner.show(R.string.runtime_video_downgrade)
+                        }
+                    }
+                    refreshStatus()
+                }
+                Signal.REMOTE_VIDEO_DOWNGRADE -> {
+                    session.remoteVideoDowngrade()
+                    videoState = session.videoState
+                    videoDowngraded = session.videoDowngraded
+                    connection?.applyVideoState(VideoProfile.STATE_AUDIO_ONLY)
+                    connection?.notifyRemoteModifyRequest(VideoProfile.STATE_AUDIO_ONLY)
+                    modifyTimeout?.invoke()
+                    modifyTimeout = null
+                    pendingModifyRequest?.let { pending ->
+                        pendingModifyRequest = null
+                        connection?.notifyLocalModifyResult(
+                            Connection.VideoProvider.SESSION_MODIFY_REQUEST_FAIL, pending, videoState)
+                    }
+                    refreshStatus()
+                }
                 Signal.DTMF -> remoteTone(event.value.firstOrNull())
                 Signal.QUALITY -> if ((session.monitorMedia || session.phase == CallPhase.EARLY_MEDIA) &&
                     !session.recovering) {
@@ -507,10 +673,21 @@ class CallManager internal constructor(private val owner: PhoneController) : Tel
                     else -> DisconnectCause.REMOTE
                 }, event.code)
                 Signal.ERROR -> when (event.value) {
-                    "flow", "quality", "stats" -> Unit
+                    "flow", "quality", "stats", "video" -> Unit
                     "recover" -> recovery.result(event.code)
                     "hold" -> holdFailed()
                     "digit" -> { session.tones.cancelAuto(); owner.show(R.string.runtime_tones) }
+                    "videoDown" -> {
+                        modifyTimeout?.invoke()
+                        modifyTimeout = null
+                        pendingModifyRequest?.let { pending ->
+                            pendingModifyRequest = null
+                            connection?.notifyLocalModifyResult(
+                                Connection.VideoProvider.SESSION_MODIFY_REQUEST_FAIL, pending, videoState)
+                            owner.show(R.string.runtime_video_downgrade)
+                            refreshStatus()
+                        }
+                    }
                     else -> end(DisconnectCause.ERROR)
                 }
                 else -> Unit // Registration and diagnostic events have no call controls.

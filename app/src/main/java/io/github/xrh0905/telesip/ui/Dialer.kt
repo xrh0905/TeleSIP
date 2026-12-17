@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -129,6 +130,7 @@ internal fun Dialer(
     onAddAccount: () -> Unit,
     onContacts: () -> Unit,
     onDial: () -> Unit,
+    onVideoCall: () -> Unit,
     onMailbox: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
@@ -166,8 +168,10 @@ internal fun Dialer(
                 DialActions(
                     canCall = state.account != null && input.text.isNotBlank(),
                     canErase = input.text.isNotEmpty(),
+                    showVideo = state.account?.video == true,
                     onContacts = onContacts,
                     onDial = { focus.clearFocus(); onDial() },
+                    onVideoCall = { focus.clearFocus(); onVideoCall() },
                     onErase = input::erase,
                     onClear = input::clear,
                 )
@@ -514,8 +518,10 @@ private fun Keypad(height: Dp, gap: Dp, onDigit: (Char) -> Unit, onMailbox: () -
 private fun DialActions(
     canCall: Boolean,
     canErase: Boolean,
+    showVideo: Boolean,
     onContacts: () -> Unit,
     onDial: () -> Unit,
+    onVideoCall: () -> Unit,
     onErase: () -> Unit,
     onClear: () -> Unit,
 ) {
@@ -526,10 +532,27 @@ private fun DialActions(
                 Glyph(R.drawable.ic_contacts, stringResource(R.string.contacts), 27.dp)
             }
         }
+        if (showVideo) {
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                IconButton(
+                    onClick = onVideoCall,
+                    enabled = canCall,
+                    modifier = Modifier.size(56.dp).testTag("dial.video"),
+                ) {
+                    Glyph(
+                        R.drawable.ic_video,
+                        stringResource(R.string.video_call),
+                        27.dp,
+                        if (canCall) colors.primary else colors.onSurface.copy(alpha = 0.35f),
+                    )
+                }
+            }
+        }
         Button(
             onClick = onDial,
             enabled = canCall,
             modifier = Modifier.weight(1.85f).heightIn(min = 62.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Glyph(R.drawable.ic_stat_call, size = 23.dp)
             Spacer(Modifier.width(10.dp))

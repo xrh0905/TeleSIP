@@ -1,0 +1,13 @@
+diff --git a/modules/avcodec/CMakeLists.txt b/modules/avcodec/CMakeLists.txt
+index 78ab85d..b8e52f1 100644
+--- a/modules/avcodec/CMakeLists.txt
++++ b/modules/avcodec/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ project(avcodec)
+ 
+ find_package(FFMPEG COMPONENTS
+-    avcodec avfilter avformat swscale avdevice avutil)
++    avcodec avutil)
+ 
+ if(NOT FFMPEG_FOUND)
+   return()

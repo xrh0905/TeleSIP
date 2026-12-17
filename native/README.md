@@ -1,6 +1,6 @@
 # TeleSIP 原生依赖
 
-`build.ps1` 在本机交叉编译 Android 静态库。源码与工具归档的 URL 和 SHA-256 见 [sources.json](sources.json)，原生运行库许可见 [assets/licenses](assets/licenses/NOTICE.txt)。仓库中的 TelecomProbe 和本地参考项目都不参与构建。
+`build.ps1` 在本机交叉编译 Android 静态库，包括 OpenSSL、Opus、libg722、re、baresip，以及视频所需的 libx264、libvpx 与 FFmpeg。源码与工具归档的 URL 和 SHA-256 见 [sources.json](sources.json)，原生运行库许可见 [assets/licenses](assets/licenses/NOTICE.txt)。仓库中的 TelecomProbe 和本地参考项目都不参与构建。
 
 ## Windows 构建
 
@@ -14,14 +14,15 @@ pwsh -NoProfile -File native/build.ps1 -Sdk D:/AndroidSDK
 - 默认生成 `x86_64` 与 `arm64-v8a`。仅调试模拟器时可指定 `-Abi x86_64`。打包双架构 APK 仍须构建两者。
 - `-Jobs 4` 可减少并发编译，默认最多 8 个任务。
 - 首次构建通过 HTTPS 下载归档，逐个校验后才解压。网络受限时可按清单文件名将相同归档复制至 `build/native/cache/` 并加 `-Offline`。无论哪种模式，已缓存但摘要不符的包都将导致失败。
-- MSYS2 的 GNU Make 和 Perl 纯脚本模块只用于在 Git Bash 环境下构建 OpenSSL。工具仅解压在工作区内，不修改系统 PATH，不随 APK 分发。
+- MSYS2 的 GNU Make 供 Git Bash 环境下的 OpenSSL、libx264、libvpx 与 FFmpeg 构建使用，Perl 纯脚本模块仅用于 OpenSSL。工具仅解压在工作区内，不修改系统 PATH，不随 APK 分发。
 - 静态库和头文件输出到 `build/native/prefix/<ABI>/{lib,include}`。脚本在这个目录之外使用 `build/native/src/` 和 `build/native/obj/` 保存中间产物。若需从干净目录重建，可在新工作区执行同一命令。
+- 视频依赖由 `build-video.sh` 调用各项目自带的 configure 脚本交叉编译：libx264 仅静态库（8 位 4:2:0），libvpx 仅 VP8 编解码，FFmpeg 仅保留 H.264 解码、libx264 编码与 H.264/HEVC 解析器并启用 `--enable-gpl --enable-libx264`（GPL 许可）。x86_64 不使用 nasm，故关闭 x264、libvpx 与 FFmpeg 的 x86 汇编；arm64 保留 clang 汇编优化。
 
 ## 修改与验证
 
 `engine-baresip/src/main/cpp/patches/<项目名>/*.patch` 按文件名排序，应用于带版本摘要的独立源码目录。修改补丁或锁定版本后重新执行构建，任一补丁应用失败会中止。修改上游版本时请同步第三方许可，并核查 JNI 与补丁使用的结构和符号。
 
-`libbaresip.a` 静态包含 AAudio、auconv、auresamp、DTLS-SRTP、G.711、libg722、Opus、ICE、STUN、TURN、SRTP 与 MWI。脚本核查生成的模块表，再将完整的 `libbaresip.a` 和 `libre.a` 连同其依赖链接到测试共享库，禁止未解析符号，并检查所有 ELF LOAD 段按 16 KiB 对齐。该测试库只在构建目录中使用。最终 APK 仍需单独验证 JNI 库、ZIP 对齐及设备上的通话行为。
+`libbaresip.a` 静态包含 AAudio、auconv、auresamp、DTLS-SRTP、G.711、libg722、Opus、ICE、STUN、TURN、SRTP、MWI 以及 avcodec、VP8 视频编解码模块。脚本核查生成的模块表，再将完整的 `libbaresip.a` 和 `libre.a` 连同其依赖（含 libavcodec、libx264、libvpx、libavutil）链接到测试共享库，禁止未解析符号，并检查所有 ELF LOAD 段按 16 KiB 对齐。该测试库只在构建目录中使用。最终 APK 仍需单独验证 JNI 库、ZIP 对齐及设备上的通话行为。
 
 ## 检查最终 APK
 

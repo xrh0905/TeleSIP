@@ -258,6 +258,11 @@ internal fun AccountEditor(
                     SectionTitle(stringResource(R.string.codecs))
                     Detail(stringResource(R.string.codecs_detail))
                     CodecOrder(account.codecs) { change(account.copy(codecs = it)) }
+                    SwitchRow(
+                        stringResource(R.string.video_calling),
+                        stringResource(R.string.video_calling_detail),
+                        account.video,
+                    ) { change(account.copy(video = it)) }
                 }
             }
             item {

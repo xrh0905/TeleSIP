@@ -7,6 +7,9 @@
 
 enum { TS_MAX_CALLS = 2, TS_DIGIT_QUEUE = 64 };
 
+// VideoProfile bits shared with Android Telecom: 1 = local transmit, 2 = receive.
+enum { TS_VIDEO_TX = 1, TS_VIDEO_RX = 2 };
+
 enum ts_dtmf { TS_AUTO, TS_RTP, TS_INFO, TS_INBAND };
 
 struct ts_engine;
@@ -28,8 +31,14 @@ struct ts_call {
     bool network_changed;
     bool recovering;
     bool recovering_resume;
+    bool video_active;
+    bool video_offer;
+    bool video_downgrade_pending;
+    enum sdp_dir video_prev_dir;
+    int video_state;
     struct tmr recovery_timeout;
     struct tmr hold_timeout;
+    struct tmr video_down_timeout;
     struct tmr media_check;
     struct tmr digit_timer;
     char digit;
@@ -55,12 +64,17 @@ struct ts_engine {
     bool focus;
     bool use_mwi;
     bool passive_mwi;
+    bool video;
 };
 
 int ts_call_command(struct ts_engine *e, const struct ts_command *cmd);
 void ts_call_event(struct ts_engine *e, enum bevent_ev ev, struct bevent *event);
 void ts_calls_close(struct ts_engine *e);
 void ts_calls_network_changed(struct ts_engine *e);
+void ts_calls_attach_engine(struct ts_engine *e);
+void ts_calls_video_surface(struct ts_engine *e, const char *id, int kind,
+                            void *window);
+const char *ts_call_id_for_video(const struct video *video);
 void ts_filter_open(void);
 void ts_filter_close(void);
 int ts_inband(struct audio *audio, char key);

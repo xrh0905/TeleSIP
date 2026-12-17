@@ -11,6 +11,10 @@
     <string name="media_answer">正在接听</string>
     <string name="media_early">早期媒体</string>
     <string name="media_dial">正在呼叫</string>
+    <string name="media_video_both">视频通话</string>
+    <string name="media_video_send">正在发送视频</string>
+    <string name="media_video_receive">正在接收视频</string>
+    <string name="media_video_audio_only">仅音频</string>
     <string name="media_index">通话 %1$d · %2$s</string>
     <string name="media_metrics">丢包 ↓ %1$s  ↑ %2$s · 往返 %3$s\n抖动 ↓ %4$s  ↑ %5$s · %6$s</string>
     <string name="runtime_bye">服务器未确认挂断（%1$d），对方通话可能仍在继续。</string>
@@ -54,5 +58,7 @@
     <string name="runtime_off">尚未注册</string>
     <string name="runtime_network">等待网络连接</string>
     <string name="runtime_microphone">无法使用麦克风，请检查应用权限。</string>
+    <string name="runtime_camera">无法使用相机，请检查应用权限。</string>
+    <string name="runtime_video_downgrade">无法将通话切换为仅音频。</string>
     <string name="runtime_overlap">请等待当前操作完成。</string>
 </resources>

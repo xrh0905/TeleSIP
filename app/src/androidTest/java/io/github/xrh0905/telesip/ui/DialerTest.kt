@@ -71,6 +71,7 @@ class DialerTest {
     @get:Rule val compose = createComposeRule()
     private val session = UiSession()
     private val requests = mutableListOf<String>()
+    private val requestVideos = mutableListOf<Boolean>()
     private val warnings = mutableListOf<Int>()
     private var openedSystem = false
     private val channelVisits = mutableListOf<String>()
@@ -90,7 +91,7 @@ class DialerTest {
             network = true,
             line = LineStatus.ENABLED,
             registration = RegistrationState.REGISTERED,
-            account = Account(server = "pbx.invalid", username = "fixture", voicemail = "8000", mwi = true),
+            account = Account(server = "pbx.invalid", username = "fixture", voicemail = "8000", mwi = true, video = true),
             voicemail = VoicemailState(waiting = true, count = 3),
         ),
     )
@@ -110,6 +111,7 @@ class DialerTest {
 
     private fun record(request: Request.Dial) {
         requests.add(request.number)
+        requestVideos.add(request.video)
     }
 
     private fun recent(
@@ -151,6 +153,7 @@ class DialerTest {
                                     session.importNumbers(listOf("7000", "8001,3;4"), warnings::add, review = false)
                                 },
                                 onDial = { session.prepareCall(phone, warnings::add, ::record) },
+                                onVideoCall = { session.prepareCall(phone, warnings::add, ::record, video = true) },
                                 onMailbox = { session.prepareCall(phone, warnings::add, ::record, mailbox = true) },
                             )
                             Page.RECENTS -> RecentsPage(
@@ -235,6 +238,53 @@ class DialerTest {
         compose.runOnIdle { assertEquals(Access.SIM, session.denied) }
         dialogAction(R.string.cancel).performClick()
         compose.runOnIdle { assertTrue(historyLoads.isEmpty()) }
+    }
+
+    @Test fun videoCallsRequestCameraWhileVoiceCallsDoNot() {
+        val base = setOf(Access.CALL, Access.MIC)
+        assertTrue(Request.Dial("7000").missing(phone, base).isEmpty())
+        assertEquals(setOf(Access.CAMERA), Request.Dial("7000", video = true).missing(phone, base))
+        assertTrue(Request.Dial("7000", video = true).missing(phone, base + Access.CAMERA).isEmpty())
+        render()
+        digit('7')
+        action(R.string.video_call).assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("7"), requests)
+            assertEquals(listOf(true), requestVideos)
+            session.dial.clear()
+        }
+        digit('8')
+        text(R.string.call).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("7", "8"), requests)
+            assertEquals(listOf(true, false), requestVideos)
+        }
+    }
+
+    @Test fun accountEditorTogglesVideoCalling() {
+        render()
+        action(R.string.settings).performClick()
+        text(R.string.edit_account).performScrollTo().performClick()
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText(label(R.string.audio)))
+        text(R.string.audio).performClick()
+        list.performScrollToNode(hasText(label(R.string.video_calling)))
+        text(R.string.video_calling).assertIsOn().performClick()
+        text(R.string.video_calling).assertIsOff()
+        text(R.string.save).performClick()
+        compose.runOnIdle { assertEquals(false, saved?.video) }
+    }
+
+    @Test fun videoActionIsHiddenWhenAccountVideoIsOff() {
+        phone = phone.copy(account = checkNotNull(phone.account).copy(video = false))
+        render()
+        action(R.string.video_call).assertDoesNotExist()
+        digit('7')
+        text(R.string.call).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("7"), requests)
+            assertEquals(listOf(false), requestVideos)
+        }
     }
 
     @Test fun historyAccessRequiresExplicitPermissionAndOffersSystemFallback() {

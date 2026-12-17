@@ -19,6 +19,7 @@ internal enum class Access(
     @StringRes val explanation: Int,
 ) {
     MIC(Manifest.permission.RECORD_AUDIO, R.string.microphone, R.string.mic_access),
+    CAMERA(Manifest.permission.CAMERA, R.string.camera, R.string.camera_access),
     CALL(Manifest.permission.CALL_PHONE, R.string.phone, R.string.call_access),
     READ(Manifest.permission.READ_PHONE_NUMBERS, R.string.line_check, R.string.read_access),
     ALERT(Manifest.permission.POST_NOTIFICATIONS, R.string.notifications, R.string.runtime_notifications_access),
@@ -50,19 +51,23 @@ internal enum class Access(
 
 // Keep dial strings out of intents, logs and saved instance state while permissions are requested.
 internal sealed interface Request {
-    class Dial(val number: String, val fromKeypad: Boolean = true) : Request
+    class Dial(val number: String, val fromKeypad: Boolean = true, val video: Boolean = false) : Request
     data object EnableStandby : Request
     class Permission(val access: Access) : Request
 }
 
 internal fun Request.missing(state: PhoneState, granted: Set<Access>): Set<Access> {
     if (this is Request.Permission) return setOf(access) - granted
+    val dial = this@missing as? Request.Dial
     val required = buildSet {
         add(Access.MIC)
-        if (this@missing is Request.Dial) add(Access.CALL)
+        if (dial != null) {
+            add(Access.CALL)
+            if (dial.video) add(Access.CAMERA)
+        }
         if (state.line == LineStatus.UNKNOWN) add(Access.READ)
         if (Build.VERSION.SDK_INT >= 37) {
-            val destination = (this@missing as? Request.Dial)?.number?.takeIf { '@' in it }
+            val destination = dial?.number?.takeIf { '@' in it }
             if (state.account?.usesLocalServer() == true || destination?.isLocalAddress() == true) {
                 add(Access.LOCAL)
             }

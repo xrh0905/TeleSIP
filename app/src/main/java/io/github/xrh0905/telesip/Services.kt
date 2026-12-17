@@ -200,13 +200,49 @@ class StandbyService : Service() {
 class MediaService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var updates: Job? = null
+
+    private fun foregroundTypes(controller: PhoneController): Int =
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+            (if (controller.granted(Manifest.permission.RECORD_AUDIO))
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+            (if (controller.granted(Manifest.permission.CAMERA) && controller.calls.hasVideoTransmit)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
+
+    /**
+     * A background answer cannot always start a while-in-use FGS. Try the full
+     * media type first, then fall back to a phone-call FGS so the call stays up.
+     */
+    private fun beginForeground(controller: PhoneController, notification: Notification): Int {
+        val full = foregroundTypes(controller)
+        val call = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+        val mic = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val camera = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        val candidates = listOf(
+            full,
+            full and camera.inv(),
+            call or mic,
+            call,
+            mic,
+        ).filter { it != 0 }.distinct()
+        var failure: SecurityException? = null
+        for (types in candidates) {
+            try {
+                startForeground(MEDIA, notification, types)
+                return types
+            } catch (error: SecurityException) {
+                failure = error
+            }
+        }
+        throw failure ?: SecurityException("media foreground service denied")
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val controller = (application as TeleSipApp).controller
         try {
             val redacted = notice(CALL_CHANNEL, getString(R.string.runtime_media)).build()
-            startForeground(MEDIA, callNotice(controller.calls.details(false), redacted),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            val initial = callNotice(controller.calls.details(false), redacted)
+            var types = beginForeground(controller, initial)
             updates?.cancel()
             updates = scope.launch {
                 val manager = getSystemService(NotificationManager::class.java)
@@ -214,6 +250,11 @@ class MediaService : Service() {
                 while (controller.calls.hasMedia) {
                     // Telecom extras use this sample even if Android hides the foreground notification.
                     val info = controller.calls.details(request = true)
+                    val nextTypes = foregroundTypes(controller)
+                    if (nextTypes != types) {
+                        runCatching { startForeground(MEDIA, callNotice(info, redacted), nextTypes) }
+                            .onSuccess { types = nextTypes }
+                    }
                     if (manager != null && controller.granted(Manifest.permission.POST_NOTIFICATIONS) &&
                         manager.areNotificationsEnabled() &&
                         manager.getNotificationChannel(CALL_CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE) {

@@ -41,7 +41,7 @@ function Test-Library([IO.Compression.ZipArchiveEntry] $Entry) {
         }
         if ($Entry.Name -ceq 'libtelesip.so') {
             $symbols = & "$llvm/llvm-nm.exe" -D --defined-only $temp
-            foreach ($method in 'start','command') {
+            foreach ($method in 'start','command','nativeSetSurface') {
                 $symbol = "Java_io_github_xrh0905_telesip_engine_NativeSip_$method"
                 if (!($symbols -match "\s$symbol$")) { throw "$name missing JNI method $method" }
             }

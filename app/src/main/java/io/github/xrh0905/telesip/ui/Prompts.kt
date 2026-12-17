@@ -116,7 +116,7 @@ internal fun Prompts(
             val target = parseDial(review.number)
             Question(
                 title = stringResource(R.string.review_call),
-                confirm = stringResource(R.string.call),
+                confirm = stringResource(if (review.video) R.string.video_call else R.string.call),
                 yes = { ui.review = null; onConfirmCall(review) },
                 no = { ui.review = null },
             ) {

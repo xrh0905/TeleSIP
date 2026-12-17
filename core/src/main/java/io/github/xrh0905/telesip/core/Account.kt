@@ -25,7 +25,8 @@ data class Account(
     val ignoreTlsErrors: Boolean = false,
     val displayName: String = "",
     val lineName: String = "",
-    val shortDescription: String = ""
+    val shortDescription: String = "",
+    val video: Boolean = false
 ) {
     override fun toString() = "Account(redacted)"
 
@@ -87,7 +88,7 @@ data class Account(
         "voicemail" to voicemail, "mwi" to mwi.toString(), "playRemoteTones" to playRemoteTones.toString(),
         "mwiTarget" to mwiTarget, "mwiPassive" to mwiPassive.toString(),
         "ignoreTlsErrors" to ignoreTlsErrors.toString(), "displayName" to displayName, "lineName" to lineName,
-        "shortDescription" to shortDescription
+        "shortDescription" to shortDescription, "video" to video.toString()
     )
 
     companion object {
@@ -102,7 +103,7 @@ data class Account(
                     getValue("mwi").toBooleanStrict(), getValue("playRemoteTones").toBooleanStrict(),
                     getValue("mwiTarget"), getValue("mwiPassive").toBooleanStrict(),
                     getValue("ignoreTlsErrors").toBooleanStrict(), getValue("displayName"), getValue("lineName"),
-                    getValue("shortDescription")
+                    getValue("shortDescription"), getValue("video").toBooleanStrict()
                 )
             }
         }

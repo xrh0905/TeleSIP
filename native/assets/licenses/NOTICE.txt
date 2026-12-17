@@ -6,11 +6,26 @@ OpenSSL 3.5.10
 https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
 Apache License 2.0 (openssl.txt)
 
+FFmpeg 7.1.1, built for TeleSIP with GPL components enabled
+https://github.com/FFmpeg/FFmpeg/tree/n7.1.1
+Copyright The FFmpeg developers.
+GPL v2 or later, including LGPL v2.1+ and GPL v2+ components (ffmpeg.txt)
+
+x264 snapshot c24e06c2e184345ceb33eb20a15d1024d9fd3497 (libx264)
+https://github.com/mirror/x264/tree/c24e06c2e184345ceb33eb20a15d1024d9fd3497
+Copyright (C) 2003-2024 x264 project
+GNU General Public License v2 or later (libx264.txt)
+
+libvpx 1.15.0
+https://github.com/webmproject/libvpx/tree/v1.15.0
+Copyright (c) 2010, The WebM Project authors. All rights reserved.
+BSD 3-Clause (libvpx.txt)
+
 Baresip Foundation
 libre 4.14.0, modified for TeleSIP
 https://github.com/baresip/re/tree/7e18b65d09696a1b0418888d82be2e44e2917af6
 BSD 3-Clause (re.txt)
-libbaresip 4.14.0, modified for TeleSIP
+libbaresip 4.14.0, modified for TeleSIP (includes avcodec and VP8 video codec modules)
 https://github.com/baresip/baresip/tree/96a5de241db5f6a57fab30e8b73f9f54bdf9be53
 BSD 3-Clause (baresip.txt)
 

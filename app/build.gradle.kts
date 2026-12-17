@@ -11,8 +11,8 @@ android {
         minSdk = 34
         applicationId = "io.github.xrh0905.telesip"
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.1.5"
+        versionCode = 9
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.addAll(listOf("x86_64", "arm64-v8a")) }
     }

@@ -37,6 +37,7 @@
     <string name="save">保存</string>
     <string name="retry">重试</string>
     <string name="call">拨打</string>
+    <string name="video_call">视频通话</string>
     <string name="contacts">从联系人选择号码</string>
     <string name="no_contacts">此设备无法打开联系人选择器</string>
     <string name="no_number">未能读取该联系人的号码</string>
@@ -113,6 +114,8 @@
     <string name="access_needed">请授权使用%1$s</string>
     <string name="microphone">麦克风</string>
     <string name="mic_access">在通话中采集并发送你的声音</string>
+    <string name="camera">相机</string>
+    <string name="camera_access">视频通话时向对方发送你的画面</string>
     <string name="phone">拨打电话</string>
     <string name="call_access">通过系统电话应用发起呼叫</string>
     <string name="line_check">本机号码</string>
@@ -176,6 +179,8 @@
     <string name="remote_tones_detail">仅在本地合成接收到的 DTMF 音，不回送给对方。</string>
     <string name="codecs">音频编解码器</string>
     <string name="codecs_detail">至少选择一项，排在前面的优先使用。</string>
+    <string name="video_calling">视频通话</string>
+    <string name="video_calling_detail">允许发起视频通话，并以视频接听来电。</string>
     <string name="raise_codec">上移 %1$s</string>
     <string name="lower_codec">下移 %1$s</string>
     <string name="voicemail">语音信箱</string>

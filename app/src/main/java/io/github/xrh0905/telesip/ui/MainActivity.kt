@@ -156,11 +156,13 @@ internal class UiSession : ViewModel() {
         warn: (Int) -> Unit,
         ready: (Request.Dial) -> Unit,
         mailbox: Boolean = false,
+        video: Boolean = false,
     ) {
         if (!state.loaded || state.loadFailed) return
         val number = if (mailbox) state.account?.voicemail.orEmpty() else dial.text
         val target = runCatching { parseDial(number) }.getOrNull()
-        val request = Request.Dial(number, fromKeypad = !mailbox)
+        val wantsVideo = video && !mailbox && state.account?.video == true
+        val request = Request.Dial(number, fromKeypad = !mailbox, video = wantsVideo)
         when {
             state.account == null -> edit(null)
             state.line == LineStatus.DISABLED || state.line == LineStatus.UNAVAILABLE -> {
@@ -290,7 +292,7 @@ class MainActivity : ComponentActivity() {
             Request.EnableStandby -> controller.setStandby(true)
             is Request.Dial -> {
                 if (request.fromKeypad && request.number != ui.dial.text) return
-                if (controller.dial(request.number) && request.fromKeypad) ui.dial.clear()
+                if (controller.dial(request.number, request.video) && request.fromKeypad) ui.dial.clear()
             }
         }
     }
@@ -363,6 +365,9 @@ class MainActivity : ComponentActivity() {
                             onAddAccount = { ui.edit(null) },
                             onContacts = ::openContacts,
                             onDial = { ui.prepareCall(controller.state.value, ::message, ::request) },
+                            onVideoCall = {
+                                ui.prepareCall(controller.state.value, ::message, ::request, video = true)
+                            },
                             onMailbox = {
                                 val account = state.account
                                 when {

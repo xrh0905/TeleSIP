@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "android_video.h"
 
 #include <errno.h>
 #define DEBUG_MODULE "telesip"
@@ -29,6 +30,16 @@ static const char config[] =
     "audio_buffer 60-220\n"
     "audio_telev_multirate yes\n"
     "audio_jitter_buffer_type adaptive\n"
+    "video_source android,nil\n"
+    "video_display android,nil\n"
+    "video_size 640x360\n"
+    "video_fps 15\n"
+    "video_bitrate 600000\n"
+    "video_fullscreen no\n"
+    "videnc_format yuv420p\n"
+    "avcodec_h264enc libx264\n"
+    "avcodec_h264dec h264\n"
+    "avcodec_profile_level_id 42e01f\n"
     "dns_getaddrinfo yes\n";
 
 static const char *option(char **options, const char *key)
@@ -72,13 +83,15 @@ static int configure(char **options)
 static int load_modules(struct ts_engine *e)
 {
     const char *const modules[] = {
-        "aaudio", "g711", "libg722", "opus", "auconv", "auresamp",
-        "srtp", "dtls_srtp", "ice", "stun", "turn"
+        "aaudio", "g711", "libg722", "opus", "avcodec", "vp8",
+        "auconv", "auresamp", "srtp", "dtls_srtp", "ice", "stun", "turn"
     };
     for (size_t i = 0; i < RE_ARRAY_SIZE(modules); ++i) {
         int err = module_load(".", modules[i]);
         if (err) return err;
     }
+    int err = ts_android_video_register();
+    if (err) return err;
     // The module maintains SUBSCRIBE dialogs. The authenticated NOTIFY
     // handler lives in the UA and stays enabled in passive-only mode.
     return e->use_mwi && !e->passive_mwi ? module_load(".", "mwi") : 0;
@@ -122,6 +135,34 @@ static int set_audio_codecs(struct account *account, const char *names)
         entry = entry->next;
     }
     return entry ? ENOTSUP : 0;
+}
+
+static int set_video_codecs(struct account *a, bool enabled)
+{
+    const struct list *available = baresip_vidcodecl();
+    if (!enabled) {
+        // An empty parameter disables video on the account. Passing NULL
+        // would only clear the list and leave videoen set.
+        int err = account_set_video_codecs(a, "");
+        if (err) return err;
+        return account_vidcodecl(a) == NULL ? 0 : ENOTSUP;
+    }
+    if (!vidcodec_find(available, "H264", NULL) ||
+        !vidcodec_find(available, "VP8", NULL))
+        return ENOTSUP;
+    int err = account_set_video_codecs(a, "H264,VP8");
+    if (err) return err;
+    const struct list *selected = account_vidcodecl(a);
+    if (!selected || selected == available) return ENOTSUP;
+    bool h264 = false, vp8 = false;
+    const struct le *le;
+    LIST_FOREACH(selected, le) {
+        const struct vidcodec *vc = le->data;
+        if (!vc || !vc->name) continue;
+        if (!str_casecmp(vc->name, "H264")) h264 = true;
+        else if (!str_casecmp(vc->name, "VP8")) vp8 = true;
+    }
+    return h264 && vp8 ? 0 : ENOTSUP;
 }
 
 static int set_route(struct account *a, const char *uri, unsigned index)
@@ -201,6 +242,14 @@ static int create_account(struct ts_engine *e, char **options)
     const char *encryption = option(options, "encryption");
     const char *dtmf = option(options, "dtmf");
     const char *codecs = option(options, "codecs");
+    const char *video = option(options, "video");
+    bool video_enabled = true;
+    if (*video) {
+        if (!strcmp(video, "true")) video_enabled = true;
+        else if (!strcmp(video, "false")) video_enabled = false;
+        else return EINVAL;
+    }
+    e->video = video_enabled;
     const char *user_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                              "0123456789!~*'()+._-";
     if (!*user || !*server || strpbrk(server, "@; <>\t\"?/") ||
@@ -245,6 +294,7 @@ static int create_account(struct ts_engine *e, char **options)
     if (!err && *encryption && strcmp(encryption, "none"))
         err = account_set_mediaenc(a, encryption);
     if (!err) err = set_audio_codecs(a, codecs);
+    if (!err) err = set_video_codecs(a, video_enabled);
     if (!err) err = ua_update_account(e->ua);
     if (!err && !strcmp(option(options, "nat"), "ice"))
         ua_add_extension(e->ua, "ice");
@@ -401,6 +451,18 @@ static int process_command(struct ts_engine *e, const struct ts_command *cmd)
         e->failed = false;
         register_if_needed(e);
     }
+    else if (!strcmp(cmd->name, "surface")) {
+        int kind = !strcmp(cmd->value, "0") ? TS_SURFACE_DISPLAY :
+                   !strcmp(cmd->value, "1") ? TS_SURFACE_PREVIEW : -1;
+        if (kind < 0) return EINVAL;
+        bool present = false;
+        ANativeWindow *window = ts_surface_store_take(cmd->id, kind, &present);
+        if (!present) {
+            if (window) ANativeWindow_release(window);
+            return 0;
+        }
+        ts_calls_video_surface(e, cmd->id, kind, window);
+    }
     else if (!strcmp(cmd->name, "network")) {
         e->registered = false;
         ts_calls_network_changed(e);
@@ -466,6 +528,7 @@ int ts_run(struct ts_bridge *bridge, int wake_fd, const char *dir, char **option
     ts_clear_options(options);
     if (!err) err = fd_listen(&listener, wake_fd, FD_READ, read_commands, &e);
     if (!err) {
+        ts_calls_attach_engine(&e);
         ts_emit(bridge, "ready", NULL, 0, NULL);
         if (e.use_mwi && account_mwi(ua_account(e.ua)))
             ts_emit(bridge, "mwiEnabled", NULL, e.passive_mwi ? 1 : 0, NULL);
@@ -488,11 +551,15 @@ close_ua:
     uag_set_exit_handler(NULL, NULL);
     ua_close();
     module_app_unload();
+    ts_android_video_unregister();
+    ts_surface_store_clear();
 close_engine:
     baresip_close();
     mod_close();
     re_thread_async_close();
 close_config:
+    ts_calls_attach_engine(NULL);
+    ts_surface_store_clear();
     conf_close();
     libre_close();
     return err;

@@ -3,8 +3,19 @@ package io.github.xrh0905.telesip.core
 enum class CallPhase { REQUESTED, RINGING, DIALING, EARLY_MEDIA, ANSWERING, ACTIVE, ENDING, ENDED }
 
 /** One writer (the Telecom dispatcher). IDs are never reused, including after cancellation. */
-class CallSession(val id: String, val incoming: Boolean, val tones: PostDial) {
+class CallSession(
+    val id: String,
+    val incoming: Boolean,
+    val tones: PostDial,
+    videoState: Int = 0
+) {
     var phase = CallPhase.REQUESTED
+        private set
+    /** Android VideoProfile state bits: TX=1, RX=2, BIDIRECTIONAL=3, AUDIO_ONLY=0. */
+    var videoState: Int = videoState and 3
+        private set
+    /** Once true, no path may return the call to video. */
+    var videoDowngraded: Boolean = false
         private set
     var localHold = false
         private set
@@ -21,6 +32,39 @@ class CallSession(val id: String, val incoming: Boolean, val tones: PostDial) {
     val monitorMedia get() = phase == CallPhase.ACTIVE && hasFocus &&
         !localHold && !remoteHold && requestedHold == null
     val canSend get() = monitorMedia && hasMedia && !recovering
+    val canSendVideo get() = videoState and 1 != 0 && phase == CallPhase.ACTIVE &&
+        hasFocus && !localHold && !remoteHold && requestedHold != true && !recovering
+
+    /** Stores the locally requested video state before negotiation. Ignored once terminal or downgraded. */
+    fun setupVideo(state: Int): Boolean {
+        if (terminal || videoDowngraded) return false
+        videoState = state and 3
+        return true
+    }
+
+    /** Applies the negotiated answer state. Audio-only permanently locks out video. */
+    fun videoNegotiated(state: Int) {
+        if (terminal) return
+        val next = state and 3
+        if (videoDowngraded && next != 0) return
+        videoState = next
+        if (videoState == 0) videoDowngraded = true
+    }
+
+    /** Local user request to drop video on an active call. */
+    fun localVideoDowngrade(): Boolean {
+        if (phase != CallPhase.ACTIVE || videoDowngraded) return false
+        videoDowngraded = true
+        videoState = 0
+        tones.setReady(canSend)
+        return true
+    }
+
+    fun remoteVideoDowngrade() {
+        if (terminal) return
+        videoState = 0
+        videoDowngraded = true
+    }
 
     fun recovery(active: Boolean) {
         if (terminal) return

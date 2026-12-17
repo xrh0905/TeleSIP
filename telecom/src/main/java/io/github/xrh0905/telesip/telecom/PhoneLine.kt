@@ -16,7 +16,14 @@ import java.util.UUID
 
 enum class LineStatus { UNKNOWN, DISABLED, ENABLED, UNAVAILABLE }
 
-class PhoneLine(context: Context, id: String, alias: String, description: String, private val color: Int) {
+class PhoneLine(
+    context: Context,
+    id: String,
+    alias: String,
+    description: String,
+    private val color: Int,
+    private val video: Boolean = false
+) {
     private val manager = context.getSystemService(TelecomManager::class.java)
     val handle = PhoneAccountHandle(ComponentName(context, SipConnectionService::class.java), id)
     val label = if (alias.isBlank()) "TeleSIP" else "TeleSIP · $alias"
@@ -26,7 +33,7 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
     fun register() {
         checkNotNull(manager).registerPhoneAccount(
             PhoneAccount.builder(handle, label)
-                .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
+                .setCapabilities(accountCaps(video))
                 .setSupportedUriSchemes(listOf(PhoneAccount.SCHEME_SIP, PhoneAccount.SCHEME_TEL))
                 .setShortDescription(shortDescription)
                 .setIcon(icon)
@@ -50,7 +57,8 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
                 val handle = account.accountHandle ?: continue
                 if (handle.componentName != component || handle.userHandle != user || handle.id == keepId) continue
                 // Only the managed, single-line format that TeleSIP has issued.
-                if (account.capabilities != PhoneAccount.CAPABILITY_CALL_PROVIDER ||
+                if ((account.capabilities != PhoneAccount.CAPABILITY_CALL_PROVIDER &&
+                        account.capabilities != accountCaps(true)) ||
                     account.supportedUriSchemes.size != 2 ||
                     !account.supportsUriScheme(PhoneAccount.SCHEME_SIP) ||
                     !account.supportsUriScheme(PhoneAccount.SCHEME_TEL)) continue
@@ -60,6 +68,11 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
                 runCatching { tm.unregisterPhoneAccount(handle) }
             }
         }
+
+        private fun accountCaps(video: Boolean): Int =
+            PhoneAccount.CAPABILITY_CALL_PROVIDER or (if (video)
+                PhoneAccount.CAPABILITY_VIDEO_CALLING or PhoneAccount.CAPABILITY_SUPPORTS_VIDEO_CALLING
+            else 0)
     }
 
     @SuppressLint("MissingPermission")
@@ -77,6 +90,7 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
         val oldIcon = existing?.icon
         if (existing == null || existing.label.toString() != label ||
             existing.shortDescription?.toString() != shortDescription || existing.highlightColor != color ||
+            existing.capabilities != accountCaps(video) ||
             oldIcon?.type != Icon.TYPE_RESOURCE || oldIcon.resId != icon.resId ||
             oldIcon.resPackage != icon.resPackage) register()
     }
@@ -94,18 +108,20 @@ class PhoneLine(context: Context, id: String, alias: String, description: String
     }
 
     @SuppressLint("MissingPermission")
-    fun place(id: String, address: Uri) {
+    fun place(id: String, address: Uri, videoState: Int = 0) {
         check(address.scheme == "sip" && status() == LineStatus.ENABLED)
         checkNotNull(manager).placeCall(address, Bundle().apply {
             putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+            putInt(TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE, videoState and 3)
             putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply { putString(SESSION_ID, id) })
         })
     }
 
-    fun incoming(id: String, address: Uri?) {
+    fun incoming(id: String, address: Uri?, videoState: Int = 0) {
         check(status() == LineStatus.ENABLED)
         checkNotNull(manager).addNewIncomingCall(handle, Bundle().apply {
             if (address != null) putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, address)
+            putInt(TelecomManager.EXTRA_INCOMING_VIDEO_STATE, videoState and 3)
             putString(SESSION_ID, id)
         })
     }

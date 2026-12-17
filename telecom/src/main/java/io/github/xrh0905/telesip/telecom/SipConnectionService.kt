@@ -10,12 +10,16 @@ import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
 import android.telecom.StatusHints
 import android.telecom.TelecomManager
+import android.telecom.VideoProfile
+import android.view.Surface
 import io.github.xrh0905.telesip.core.VoiceQuality
 
 interface TelecomHost { val telecom: TelecomDelegate }
 
 interface TelecomDelegate {
-    fun create(handle: PhoneAccountHandle?, id: String?, incoming: Boolean, address: Uri?): Connection?
+    fun create(
+        handle: PhoneAccountHandle?, id: String?, incoming: Boolean, address: Uri?, videoState: Int
+    ): Connection?
     fun failed(id: String?, incoming: Boolean)
     fun focus(granted: Boolean, released: (() -> Unit)? = null)
 }
@@ -27,7 +31,7 @@ class SipConnectionService : ConnectionService() {
         ?: extras?.getBundle(TelecomManager.EXTRA_INCOMING_CALL_EXTRAS)?.getString(SESSION_ID)
 
     private fun create(request: ConnectionRequest, incoming: Boolean) =
-        delegate.create(request.accountHandle, request.session, incoming, request.address)
+        delegate.create(request.accountHandle, request.session, incoming, request.address, request.videoState)
             ?: Connection.createFailedConnection(DisconnectCause(DisconnectCause.ERROR))
 
     override fun onCreateIncomingConnection(h: PhoneAccountHandle?, r: ConnectionRequest) = create(r, true)
@@ -43,7 +47,10 @@ class SipConnectionService : ConnectionService() {
 }
 
 interface CallControls {
-    fun answer()
+    fun answer(videoState: Int)
+    fun videoModify(from: Int, to: Int)
+    fun videoResponse(state: Int)
+    fun videoSurface(kind: Int, surface: Surface?)
     fun end(cause: Int)
     fun deflect(address: Uri)
     fun hold(held: Boolean)
@@ -59,10 +66,18 @@ class SipConnection(
     incoming: Boolean,
     address: Uri,
     callerName: String?,
-    restricted: Boolean
+    restricted: Boolean,
+    private val videoEnabled: Boolean = false,
+    initialVideoState: Int = 0
 ) : Connection() {
     private var finished = false
     private var publishedKeys = emptySet<String>()
+    private var provider: VideoProvider? = null
+    private var previewSurface: Surface? = null
+    private var displaySurface: Surface? = null
+    private val videoCaps
+        get() = if (videoEnabled)
+            CAPABILITY_SUPPORTS_VT_LOCAL_BIDIRECTIONAL or CAPABILITY_SUPPORTS_VT_REMOTE_BIDIRECTIONAL else 0
     init {
         if (incoming && restricted) {
             setAddress(null, TelecomManager.PRESENTATION_RESTRICTED)
@@ -74,7 +89,12 @@ class SipConnection(
         }
         setAudioModeIsVoip(true)
         connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_MUTE or
-            (if (incoming) CAPABILITY_SUPPORT_DEFLECT else 0)
+            (if (incoming) CAPABILITY_SUPPORT_DEFLECT else 0) or videoCaps
+        if (videoEnabled) {
+            val videoProvider = VideoProvider().also { provider = it }
+            setVideoProvider(videoProvider)
+            setVideoState(initialVideoState and 3)
+        }
         setInitializing()
         if (incoming) setRinging() else setDialing()
     }
@@ -110,13 +130,22 @@ class SipConnection(
 
     fun connected() {
         if (finished) return
-        connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_HOLD or CAPABILITY_MUTE
+        connectionCapabilities = CAPABILITY_SUPPORT_HOLD or CAPABILITY_HOLD or CAPABILITY_MUTE or videoCaps
         setActive()
+        reportVideoFormat()
+    }
+
+    private fun reportVideoFormat() {
+        if (!videoEnabled || finished) return
+        provider?.changePeerDimensions(VIDEO_WIDTH, VIDEO_HEIGHT)
+        provider?.changeVideoQuality(VideoProfile.QUALITY_MEDIUM)
     }
 
     fun finish(cause: Int, message: String?) {
         if (finished) return
         finished = true
+        runCatching { setVideoProvider(null) }
+        provider = null
         updateHd(false)
         if (publishedKeys.isNotEmpty()) removeExtras(publishedKeys.toList())
         statusHints = null
@@ -124,8 +153,76 @@ class SipConnection(
         destroy()
     }
 
-    override fun onAnswer() = controls.answer()
-    override fun onAnswer(videoState: Int) = onAnswer()
+    fun applyVideoState(state: Int) {
+        if (finished) return
+        setVideoState(state and 3)
+        if ((state and 3) != VideoProfile.STATE_AUDIO_ONLY) reportVideoFormat()
+    }
+
+    fun notifyLocalModifyResult(status: Int, requestState: Int, responseState: Int) {
+        if (finished) return
+        provider?.receiveSessionModifyResponse(
+            status, VideoProfile(requestState and 3), VideoProfile(responseState and 3)
+        )
+    }
+
+    fun notifyRemoteModifyRequest(state: Int) {
+        if (finished) return
+        provider?.receiveSessionModifyRequest(VideoProfile(state and 3))
+    }
+
+    private companion object {
+        const val VIDEO_WIDTH = 640
+        const val VIDEO_HEIGHT = 360
+    }
+
+    private inner class VideoProvider : Connection.VideoProvider() {
+        override fun onSetCamera(cameraId: String?) {
+            if (finished) return
+            changeCameraCapabilities(VideoProfile.CameraCapabilities(640, 360, false, 1f))
+        }
+
+        override fun onSetPreviewSurface(surface: Surface?) {
+            if (finished) return
+            if (surface === previewSurface) return
+            previewSurface = surface
+            controls.videoSurface(1, surface)
+        }
+
+        override fun onSetDisplaySurface(surface: Surface?) {
+            if (finished) return
+            if (surface === displaySurface) return
+            displaySurface = surface
+            controls.videoSurface(0, surface)
+        }
+
+        override fun onSetDeviceOrientation(rotation: Int) {}
+        override fun onSetZoom(zoom: Float) {}
+        override fun onSetPauseImage(uri: Uri?) {}
+
+        override fun onRequestCameraCapabilities() {
+            if (finished) return
+            changeCameraCapabilities(VideoProfile.CameraCapabilities(640, 360, false, 1f))
+        }
+
+        override fun onRequestConnectionDataUsage() {
+            if (finished) return
+            setCallDataUsage(0)
+        }
+
+        override fun onSendSessionModifyRequest(fromProfile: VideoProfile, toProfile: VideoProfile) {
+            if (finished) return
+            controls.videoModify(fromProfile.videoState, toProfile.videoState)
+        }
+
+        override fun onSendSessionModifyResponse(responseProfile: VideoProfile) {
+            if (finished) return
+            controls.videoResponse(responseProfile.videoState)
+        }
+    }
+
+    override fun onAnswer() = controls.answer(VideoProfile.STATE_AUDIO_ONLY)
+    override fun onAnswer(videoState: Int) = controls.answer(videoState and 3)
     override fun onReject() = controls.end(DisconnectCause.REJECTED)
     override fun onReject(rejectReason: Int) = onReject()
     override fun onReject(replyMessage: String?) = onReject()

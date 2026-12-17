@@ -13,8 +13,10 @@ sealed class SipCommand(val name: String, val id: String = "", val value: String
     object Stop : SipCommand("stop")
     class Network(link: String) : SipCommand("network", value = link)
     class Focus(granted: Boolean, ticket: String = "") : SipCommand("focus", ticket, bit(granted))
-    class Dial(id: String, address: String) : SipCommand("dial", id, address)
-    class Answer(id: String) : SipCommand("answer", id)
+    class Dial(id: String, address: String, video: Boolean = false) :
+        SipCommand("dial", id, (if (video) "1" else "0") + address)
+    class Answer(id: String, videoState: Int = 0) : SipCommand("answer", id, (videoState and 3).toString())
+    class VideoDowngrade(id: String) : SipCommand("videoDown", id)
     class Hangup(id: String) : SipCommand("hangup", id)
     class Reject(id: String, status: Int = 486) : SipCommand("reject", id, status.toString())
     class Deflect(id: String, address: String) : SipCommand("deflect", id, address)
@@ -61,6 +63,9 @@ enum class Signal(val wire: String) {
     AUDIO_DEBUG("audioDebug"),
     FLOW("flow"),
     RECOVERY("recovery"),
+    VIDEO("video"),
+    VIDEO_DOWNGRADE("videoDown"),
+    REMOTE_VIDEO_DOWNGRADE("remoteVideoDown"),
     CLOSED("closed");
 
     companion object {

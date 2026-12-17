@@ -140,6 +140,86 @@ class CoreTest {
         assertEquals("[::1]:5061", cfg.copy(server = "::1").authority)
     }
 
+    @Test fun videoAccountRoundTripDefaultsOffAndOldRecordsCompatible() {
+        val cfg = account.copy(video = true)
+        assertNull(cfg.validate())
+        assertEquals(cfg, Account.from(cfg.values()))
+        assertTrue(Account.from(cfg.values()).video)
+        assertFalse(account.video)
+        assertFalse(Account.from(account.values() - "video").video)
+        assertFalse(Account.from(emptyMap()).video)
+    }
+
+    @Test fun videoStateSetupAndCameraGating() {
+        val c = CallSession("v", false, PostDial("", time, Sink(time)))
+        assertFalse(c.canSendVideo)
+        assertTrue(c.setupVideo(2))
+        assertEquals(2, c.videoState)
+        c.attach()
+        c.focus(true)
+        c.establish()
+        assertFalse(c.canSendVideo)
+        assertTrue(c.setupVideo(3))
+        assertTrue(c.canSendVideo)
+        c.remoteHold(true)
+        assertFalse(c.canSendVideo)
+        c.remoteHold(false)
+        assertTrue(c.canSendVideo)
+        c.requestHold(true)
+        assertFalse(c.canSendVideo)
+    }
+
+    @Test fun audioOnlyNegotiationLocksOutVideoUpgrades() {
+        val c = call("")
+        assertTrue(c.setupVideo(3))
+        c.establish()
+        assertTrue(c.canSendVideo)
+        c.videoNegotiated(0)
+        assertEquals(0, c.videoState)
+        assertTrue(c.videoDowngraded)
+        assertFalse(c.canSendVideo)
+        assertFalse(c.setupVideo(3))
+        c.videoNegotiated(3)
+        assertEquals(0, c.videoState)
+        assertTrue(c.videoDowngraded)
+        assertFalse(c.canSendVideo)
+        assertFalse(c.localVideoDowngrade())
+    }
+
+    @Test fun localAndRemoteVideoDowngradeArePermanent() {
+        val local = call("", id = "a")
+        assertTrue(local.setupVideo(3))
+        assertFalse(local.localVideoDowngrade())
+        local.establish()
+        assertTrue(local.canSendVideo)
+        assertTrue(local.localVideoDowngrade())
+        assertEquals(0, local.videoState)
+        assertTrue(local.videoDowngraded)
+        assertFalse(local.canSendVideo)
+        assertFalse(local.localVideoDowngrade())
+        assertFalse(local.setupVideo(3))
+        local.videoNegotiated(3)
+        assertEquals(0, local.videoState)
+        local.terminate()
+        local.videoNegotiated(3)
+        assertEquals(0, local.videoState)
+
+        val remote = call("", id = "b")
+        assertTrue(remote.setupVideo(3))
+        remote.establish()
+        assertTrue(remote.canSendVideo)
+        remote.remoteVideoDowngrade()
+        assertEquals(0, remote.videoState)
+        assertTrue(remote.videoDowngraded)
+        assertFalse(remote.canSendVideo)
+        assertFalse(remote.localVideoDowngrade())
+        assertFalse(remote.setupVideo(3))
+        remote.terminate()
+        remote.remoteVideoDowngrade()
+        assertEquals(0, remote.videoState)
+        assertTrue(remote.videoDowngraded)
+    }
+
     @Test fun profileLabelsAreIndependentAndBackwardCompatible() {
         val fields = account.values() - setOf("displayName", "lineName", "shortDescription")
         assertEquals(account, Account.from(fields))

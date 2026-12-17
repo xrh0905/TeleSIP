@@ -9,6 +9,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
+import android.view.Surface
 import io.github.xrh0905.telesip.core.*
 import io.github.xrh0905.telesip.engine.NativeSip
 import io.github.xrh0905.telesip.engine.Signal
@@ -68,7 +69,8 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
     private var microphone = granted(Manifest.permission.RECORD_AUDIO)
     private var visible = false
     private val simMonitor = SimMonitor(app) { current = current.copy(sim = it) }
-    private var pending: DialTarget? = null
+    private data class PendingDial(val target: DialTarget, val video: Boolean)
+    private var pending: PendingDial? = null
     private val engine by lazy { NativeSip { event -> handler.post { onEvent(event) } } }
     // Instrumentation may observe event types and packet counters, never SIP payloads or digits.
     internal var diagnostics: ((String, String, Int, String) -> Unit)? = null
@@ -165,7 +167,7 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
 
     private fun phoneLine(id: String, account: Account?) =
         PhoneLine(app, id, account?.lineName.orEmpty(), account?.shortDescription.orEmpty(),
-            app.getColor(R.color.launcher_background))
+            app.getColor(R.color.launcher_background), account?.video ?: false)
 
     private fun change(account: Account?): Boolean {
         if (!current.loaded || saving) return show(R.string.runtime_overlap)
@@ -276,21 +278,28 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
         return !emergency || show(R.string.runtime_emergency)
     }
 
-    fun dial(input: String): Boolean {
+    fun dial(input: String, video: Boolean = false): Boolean {
         val target = runCatching { parseDial(input) }.getOrElse { return show(R.string.runtime_dial) }
         if (!safeDestination(target)) return false
         if (saving || pending != null) return show(R.string.runtime_overlap)
         if (!granted(Manifest.permission.CALL_PHONE) || !granted(Manifest.permission.RECORD_AUDIO))
             return show(R.string.runtime_security)
         refresh()
-        if (current.account == null || current.line != LineStatus.ENABLED) return show(R.string.runtime_line)
+        val account = current.account ?: return show(R.string.runtime_line)
+        val wantsVideo = video && account.video
+        if (wantsVideo && !granted(Manifest.permission.CAMERA)) return show(R.string.runtime_camera)
+        if (current.line != LineStatus.ENABLED) return show(R.string.runtime_line)
         if (current.calls >= 2) return show(R.string.runtime_full)
         if (!current.network) return show(R.string.runtime_network)
-        pending = target
+        pending = PendingDial(target, wantsVideo)
         handler.postDelayed(pendingTimeout, 30_000)
         if (current.registration in setOf(RegistrationState.FAILED, RegistrationState.AUTH_FAILED)) registration.retry()
         reconcile()
         return true
+    }
+
+    internal fun surface(id: String, kind: Int, surface: Surface?) {
+        runCatching { engine.setSurface(id, kind, surface) }
     }
 
     internal fun cancelPending() {
@@ -309,7 +318,7 @@ class PhoneController internal constructor(internal val app: TeleSipApp) {
         val target = pending
         if (target != null && accepting) {
             cancelPending()
-            calls.place(target)
+            calls.place(target.target, target.video)
         }
     }
 

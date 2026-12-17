@@ -1,0 +1,499 @@
+diff --git a/include/baresip.h b/include/baresip.h
+index d4879d2..78cb918 100644
+--- a/include/baresip.h
++++ b/include/baresip.h
+@@ -247,6 +247,11 @@ void call_cancel_recovery(struct call *call);
+ void call_set_audio_ldir(struct call *call, enum sdp_dir dir);
+ void call_set_video_ldir(struct call *call, enum sdp_dir dir);
+ int  call_set_video_dir(struct call *call, enum sdp_dir dir);
++int  call_request_video_dir(struct call *call, enum sdp_dir dir,
++			    sip_resp_h *handler, void *arg);
++int  call_restore_video_dir(struct call *call, enum sdp_dir dir);
++void call_cancel_video_dir(struct call *call);
++void call_disable_video(struct call *call);
+ int  call_update_media(struct call *call);
+ int  call_send_digit(struct call *call, char key);
+ int  call_send_digit_info(struct call *call, char key, uint32_t duration_ms);
+@@ -1526,6 +1531,7 @@ int  video_start_source(struct video *v);
+ int  video_start_display(struct video *v, const char *peer);
+ void video_stop_display(struct video *v);
+ void video_stop(struct video *v);
++void  video_suspend(struct video *v, bool suspended);
+ int   video_set_fullscreen(struct video *v, bool fs);
+ void  video_vidsrc_set_device(struct video *v, const char *dev);
+ int   video_set_source(struct video *v, const char *name, const char *dev);
+@@ -1537,6 +1543,7 @@ struct stream *video_strm(const struct video *v);
+ const struct vidcodec *video_codec(const struct video *vid, bool tx);
+ void video_sdp_attr_decode(struct video *v);
+ void video_req_keyframe(struct video *vid);
++void video_request_keyframe(struct video *v);
+ 
+ double video_calc_seconds(uint64_t rtp_ts);
+ double video_timestamp_to_seconds(uint64_t timestamp);
+diff --git a/src/call.c b/src/call.c
+index 4e092f1..738e494 100644
+--- a/src/call.c
++++ b/src/call.c
+@@ -88,6 +88,11 @@ struct call {
+ 
+ 	enum sdp_dir estadir;      /**< Established audio direction         */
+ 	enum sdp_dir estvdir;      /**< Established video direction         */
++	bool video_downgraded;     /**< Video stream kept inactive          */
++	enum sdp_dir video_prev_dir; /**< Video direction before modify     */
++	sip_resp_h *video_reqh;    /**< Video modify response handler       */
++	void *video_req_arg;       /**< Video modify handler argument       */
++	bool video_pending;        /**< Video modify response pending       */
+ 	bool use_video;
+ 	bool use_rtp;
+ 	struct pl *user_data;      /**< User data related to the call       */
+@@ -486,9 +491,16 @@ static void menc_event_handler(enum menc_event event,
+ 			}
+ 		}
+ 		else if (strstr(prm, "video")) {
+-			stream_set_secure(video_strm(call->video), true);
+-			if (secure_rtcp)
+-				stream_start_rtcp(video_strm(call->video));
++			struct stream *vstrm = video_strm(call->video);
++
++			if (!vstrm)
++				break;
++			/* An RTCP-only DTLS handshake cannot enable video RTP. */
++			if (secure_rtcp) {
++				stream_start_rtcp(vstrm);
++				break;
++			}
++			stream_set_secure(vstrm, true);
+ 			err = video_update(call->video, call->peer_uri);
+ 			if (err) {
+ 				warning("call: secure: could not"
+@@ -907,6 +919,11 @@ int call_alloc(struct call **callp, const struct config *cfg, struct list *lst,
+ 	call->af     = prm->af;
+ 	call->estadir = SDP_SENDRECV;
+ 	call->estvdir = SDP_SENDRECV;
++	call->video_downgraded = false;
++	call->video_prev_dir = SDP_INACTIVE;
++	call->video_reqh = NULL;
++	call->video_req_arg = NULL;
++	call->video_pending = false;
+ 	call->use_rtp = prm->use_rtp;
+ 	call_decode_sip_autoanswer(call, msg);
+ 	call_decode_diverter(call, msg);
+@@ -1413,8 +1430,19 @@ int call_answer(struct call *call, uint16_t scode, enum vidmode vmode)
+ 		return EAGAIN;
+ 	}
+ 
+-	if (vmode == VIDMODE_OFF)
+-		call->video = mem_deref(call->video);
++	if (vmode == VIDMODE_OFF && call->video) {
++		struct stream *vstrm = video_strm(call->video);
++
++		if (sdp_media_rport(stream_sdpmedia(vstrm))) {
++			/* A video offer must get a video answer line. */
++			call->video_downgraded = true;
++			call->estvdir = SDP_INACTIVE;
++			stream_set_ldir(vstrm, SDP_INACTIVE);
++		}
++		else {
++			call->video = mem_deref(call->video);
++		}
++	}
+ 
+ 	info("call: answering call on line %u from %s with %u\n",
+ 			call->linenum, call->peer_uri, scode);
+@@ -1587,8 +1615,11 @@ static int recovery_offer(struct call *call)
+ 	if (err)
+ 		return err;
+ 	if (call->resume_on_recovery) {
++		struct le *le;
++
+ 		call->on_hold = false;
+-		stream_hold(audio_strm(call->audio), false);
++		FOREACH_STREAM
++			stream_hold(le->data, false);
+ 	}
+ 	err = bevent_call_emit(BEVENT_CALL_LOCAL_SDP, call, "offer");
+ 	if (!err)
+@@ -1611,8 +1642,11 @@ void call_cancel_recovery(struct call *call)
+ 	call->recovery_arg = NULL;
+ 	call->discard_gather = true;
+ 	if (call->gathering) {
++		struct le *le;
++
+ 		call->gathering = false;
+-		stream_cancel_gather(audio_strm(call->audio));
++		FOREACH_STREAM
++			stream_cancel_gather(le->data);
+ 		call->mnats = mem_deref(call->mnats);
+ 	}
+ }
+@@ -1624,10 +1658,11 @@ int call_recover_audio(struct call *call, bool resume, sip_resp_h *handler,
+ 	const struct network *net = baresip_network();
+ 	const struct sa *local, *remote;
+ 	struct stream *s;
++	struct le *le;
+ 	struct account *acc;
+ 	int err;
+ 
+-	if (!call || !handler || !call->audio || call->video ||
++	if (!call || !handler || !call->audio ||
+ 	    call->state != CALL_STATE_ESTABLISHED)
+ 		return EINVAL;
+ 	if (call->recoveryh || call->on_hold != resume ||
+@@ -1646,9 +1681,13 @@ int call_recover_audio(struct call *call, bool resume, sip_resp_h *handler,
+ 	if (!local)
+ 		return EADDRNOTAVAIL;
+ 
+-	err = stream_rebind_audio(s, local);
+-	if (err)
+-		return err;
++	FOREACH_STREAM {
++		struct stream *strm = le->data;
++
++		err = stream_rebind_audio(strm, local);
++		if (err)
++			return err;
++	}
+ 
+ 	call->af = sa_af(local);
+ 	sdp_session_set_laddr(call->sdp, local);
+@@ -1666,8 +1705,15 @@ int call_recover_audio(struct call *call, bool resume, sip_resp_h *handler,
+ 				net_dnsc(baresip_network()), call->af,
+ 				acc->stun_host, acc->stun_user, acc->stun_pass,
+ 				call->sdp, true, mnat_handler, call);
+-		if (!err)
+-			err = stream_regather(s, call->mnats);
++		if (!err) {
++			FOREACH_STREAM {
++				struct stream *strm = le->data;
++
++				err = stream_regather(strm, call->mnats);
++				if (err)
++					break;
++			}
++		}
+ 	}
+ 	else
+ 		err = recovery_offer(call);
+@@ -1730,6 +1776,161 @@ int call_set_video_dir(struct call *call, enum sdp_dir dir)
+ }
+ 
+ 
++static void video_dir_response(int err, const struct sip_msg *msg, void *arg)
++{
++	struct call *call = arg;
++	sip_resp_h *handler;
++	void *harg;
++
++	if (!call)
++		return;
++
++	handler = call->video_reqh;
++	harg = call->video_req_arg;
++
++	if (!call->video_pending)
++		return;
++
++	if (!err && msg && msg->scode >= 200 && msg->scode < 300) {
++		call->video_pending = false;
++		if (call->estvdir == SDP_INACTIVE)
++			call->video_downgraded = true;
++	}
++
++	if (handler)
++		handler(err, msg, harg);
++}
++
++
++/**
++ * Change the video direction with a watched re-INVITE/UPDATE
++ *
++ * @param call    Call object
++ * @param dir     New video SDP direction
++ * @param handler Response handler called after the answer is acknowledged
++ * @param arg     Handler argument
++ *
++ * @return 0 if success, otherwise errorcode
++ */
++int call_request_video_dir(struct call *call, enum sdp_dir dir,
++			   sip_resp_h *handler, void *arg)
++{
++	int err;
++
++	if (!call || !call->sess || !handler || !call->video ||
++	    call->state != CALL_STATE_ESTABLISHED)
++		return EINVAL;
++	if (call->on_hold || call->video_downgraded || call->recoveryh ||
++	    call->video_pending || !sipsess_can_watch_modify(call->sess))
++		return EBUSY;
++
++	call->video_prev_dir = call->estvdir;
++	call->video_reqh = handler;
++	call->video_req_arg = arg;
++
++	err = sipsess_watch_modify(call->sess, video_dir_response, call);
++	if (err) {
++		call->video_reqh = NULL;
++		call->video_req_arg = NULL;
++		return err;
++	}
++
++	call->estvdir = dir;
++	stream_set_ldir(video_strm(call->video), dir);
++	call->video_pending = true;
++
++	err = call_modify(call);
++	if (err) {
++		call->video_pending = false;
++		call->video_reqh = NULL;
++		call->video_req_arg = NULL;
++		call->estvdir = call->video_prev_dir;
++		call->video_downgraded =
++			(call->video_prev_dir == SDP_INACTIVE);
++		stream_set_ldir(video_strm(call->video),
++				call->video_prev_dir);
++		(void)sipsess_watch_modify(call->sess, NULL, NULL);
++		(void)call_update_media(call);
++	}
++
++	return err;
++}
++
++
++/**
++ * Restore the video direction after a rejected request
++ *
++ * @param call Call object
++ * @param dir  Restored video SDP direction
++ *
++ * @return 0 if success, otherwise errorcode
++ */
++int call_restore_video_dir(struct call *call, enum sdp_dir dir)
++{
++	if (!call)
++		return EINVAL;
++
++	if (call->video_pending && call->sess)
++		sipsess_abort_modify(call->sess, video_dir_response, call);
++
++	call->estvdir = dir;
++	call->video_downgraded = (dir == SDP_INACTIVE);
++	call->video_pending = false;
++	call->video_reqh = NULL;
++	call->video_req_arg = NULL;
++	if (call->video)
++		stream_set_ldir(video_strm(call->video), dir);
++
++	return call_update_media(call);
++}
++
++
++/**
++ * Cancel a pending video direction change
++ *
++ * @param call Call object
++ */
++void call_cancel_video_dir(struct call *call)
++{
++	enum sdp_dir prev;
++
++	if (!call || !call->video_pending)
++		return;
++
++	if (call->sess)
++		sipsess_abort_modify(call->sess, video_dir_response, call);
++
++	prev = call->video_prev_dir;
++	call->video_pending = false;
++	call->video_reqh = NULL;
++	call->video_req_arg = NULL;
++	call->estvdir = prev;
++	call->video_downgraded = (prev == SDP_INACTIVE);
++	if (call->video)
++		stream_set_ldir(video_strm(call->video), prev);
++	(void)call_update_media(call);
++}
++
++
++/**
++ * Disable video locally without a SIP request
++ *
++ * @param call Call object
++ */
++void call_disable_video(struct call *call)
++{
++	if (!call)
++		return;
++
++	if (call->video) {
++		call->video_downgraded = true;
++		call->estvdir = SDP_INACTIVE;
++		stream_set_ldir(video_strm(call->video), SDP_INACTIVE);
++		video_stop(call->video);
++	}
++}
++
++
+ int call_sdp_get(const struct call *call, struct mbuf **descp, bool offer)
+ {
+ 	if (!call)
+@@ -2144,6 +2345,12 @@ static int sipsess_offer_handler(struct mbuf **descp,
+ 			return err;
+ 		}
+ 
++		if (call->video_downgraded && call->video) {
++			call->estvdir = SDP_INACTIVE;
++			stream_set_ldir(video_strm(call->video),
++					SDP_INACTIVE);
++		}
++
+ 		if (detect_hold_resume(&hold_ev, call, old_rdir, true))
+ 			bevent_call_emit(hold_ev, call, "");
+ 
+diff --git a/src/stream.c b/src/stream.c
+index 05d8984..f5b25b0 100644
+--- a/src/stream.c
++++ b/src/stream.c
+@@ -422,13 +422,14 @@ void stream_cancel_gather(struct stream *s)
+ }
+ 
+ 
+-/* Audio-only, one receive loop. Swap the RTP and RTCP descriptors under
+- * the same lock as rtp_send, then rebuild only address-dependent state. */
++/* One receive loop. Swap the RTP and RTCP descriptors under the same lock
++ * as rtp_send, then rebuild only address-dependent state. */
+ int stream_rebind_audio(struct stream *s, const struct sa *laddr)
+ {
+ 	struct sa rtcp;
+ 	int err;
+-	if (!s || !s->rtp || s->type != MEDIA_AUDIO || !laddr)
++	if (!s || !s->rtp || !laddr ||
++	    (s->type != MEDIA_AUDIO && s->type != MEDIA_VIDEO))
+ 		return EINVAL;
+ 	if (s->rxm.use_rxthread || s->bundle)
+ 		return ENOTSUP;
+@@ -1069,15 +1070,20 @@ void stream_hold(struct stream *s, bool hold)
+ 	dir = s->ldir;
+ 
+ 	if (hold) {
+-		switch (s->ldir) {
+-			case SDP_RECVONLY:
+-				dir = SDP_INACTIVE;
+-				break;
+-			case SDP_SENDRECV:
+-				dir = SDP_SENDONLY;
+-				break;
+-			default:
+-				break;
++		if (s->type == MEDIA_VIDEO) {
++			dir = SDP_INACTIVE;
++		}
++		else {
++			switch (s->ldir) {
++				case SDP_RECVONLY:
++					dir = SDP_INACTIVE;
++					break;
++				case SDP_SENDRECV:
++					dir = SDP_SENDONLY;
++					break;
++				default:
++					break;
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/video.c b/src/video.c
+index 545ce50..48bec8b 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -167,6 +167,7 @@ struct video {
+ 	struct tmr tmr;         /**< Timer for frame-rate estimation      */
+ 	char *peer;             /**< Peer URI                             */
+ 	bool nack_pli;          /**< Send NACK/PLI to peer                */
++	bool suspended;         /**< Video stopped by the application     */
+ 	video_err_h *errh;      /**< Error handler                        */
+ 	void *arg;              /**< Error handler argument               */
+ };
+@@ -1295,6 +1296,9 @@ int video_update(struct video *v, const char *peer)
+ 	if (!v)
+ 		return EINVAL;
+ 
++	if (v->suspended)
++		return 0;
++
+ 	m = stream_sdpmedia(v->strm);
+ 
+ 	debug("video: update\n");
+@@ -1360,6 +1364,9 @@ int video_start_source(struct video *v)
+ 	if (!v)
+ 		return EINVAL;
+ 
++	if (v->suspended)
++		return 0;
++
+ 	if (v->vtx.vsrc)
+ 		return 0;
+ 
+@@ -1435,6 +1442,9 @@ int video_start_display(struct video *v, const char *peer)
+ 	if (!v)
+ 		return EINVAL;
+ 
++	if (v->suspended)
++		return 0;
++
+ 	if (v->vrx.vidisp)
+ 		return 0;
+ 
+@@ -1455,8 +1465,10 @@ int video_start_display(struct video *v, const char *peer)
+ 			return err;
+ 		}
+ 
+-		if (v->vrx.vc)
++		if (v->vrx.vc) {
+ 			info("%H", vrx_print_pipeline, &v->vrx);
++			request_picture_update(&v->vrx);
++		}
+ 	}
+ 	else {
+ 		info("video: no video display\n");
+@@ -1522,6 +1534,23 @@ void video_stop(struct video *v)
+ }
+ 
+ 
++/**
++ * Suspend or resume the video stream
++ *
++ * @param v         Video object
++ * @param suspended True to suspend and stop video, false to resume
++ */
++void video_suspend(struct video *v, bool suspended)
++{
++	if (!v)
++		return;
++
++	v->suspended = suspended;
++	if (suspended)
++		video_stop(v);
++}
++
++
+ static int vidisp_update(struct vrx *vrx)
+ {
+ 	struct vidisp *vd = vrx->vd;
+@@ -1963,3 +1992,17 @@ void video_req_keyframe(struct video *vid)
+ 	vid->vtx.picup = true;
+ 	mtx_unlock(vid->vtx.lock_enc);
+ }
++
++
++/**
++ * Request a new keyframe from the remote encoder (PLI/FIR)
++ *
++ * @param v Video object
++ */
++void video_request_keyframe(struct video *v)
++{
++	if (!v || !v->vrx.vc)
++		return;
++
++	request_picture_update(&v->vrx);
++}

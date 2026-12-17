@@ -37,6 +37,30 @@
       "https://codeload.github.com/baresip/baresip/tar.gz/96a5de241db5f6a57fab30e8b73f9f54bdf9be53"
     ]
   },
+  "ffmpeg": {
+    "archive": "ffmpeg-7.1.1.tar.gz",
+    "sha256": "f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d",
+    "urls": [
+      "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.1.tar.gz",
+      "https://ghproxy.cn/https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.1.tar.gz"
+    ]
+  },
+  "libx264": {
+    "archive": "x264-c24e06c.tar.gz",
+    "sha256": "090d730e867fc63631782a1287974635d1237d0fa7c6fd1d09fd543620a56689",
+    "urls": [
+      "https://github.com/mirror/x264/archive/c24e06c2e184345ceb33eb20a15d1024d9fd3497.tar.gz",
+      "https://ghproxy.cn/https://github.com/mirror/x264/archive/c24e06c2e184345ceb33eb20a15d1024d9fd3497.tar.gz"
+    ]
+  },
+  "libvpx": {
+    "archive": "libvpx-1.15.0.tar.gz",
+    "sha256": "e935eded7d81631a538bfae703fd1e293aad1c7fd3407ba00440c95105d2011e",
+    "urls": [
+      "https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.0.tar.gz",
+      "https://ghproxy.cn/https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.0.tar.gz"
+    ]
+  },
   "make": {
     "archive": "make-4.4.1-3-x86_64.pkg.tar.zst",
     "sha256": "af0bdba17f06fe037f0194069adaa31a8fe45f1a11381501896aea1fae37bd5d",

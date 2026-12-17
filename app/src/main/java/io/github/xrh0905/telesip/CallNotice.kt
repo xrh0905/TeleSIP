@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.telecom.TelecomManager
+import android.telecom.VideoProfile
 import io.github.xrh0905.telesip.core.CallPhase
 import io.github.xrh0905.telesip.core.VoiceQuality
 import io.github.xrh0905.telesip.ui.MainActivity
@@ -18,7 +19,9 @@ import java.text.NumberFormat
 internal data class CallDetail(
     val phase: CallPhase, val localHold: Boolean, val remoteHold: Boolean, val quality: VoiceQuality?,
     val reconnecting: Boolean,
-    val srtp: Boolean = false
+    val srtp: Boolean = false,
+    val videoState: Int = VideoProfile.STATE_AUDIO_ONLY,
+    val videoDowngraded: Boolean = false,
 )
 
 internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notification): Notification {
@@ -37,8 +40,15 @@ internal fun Context.callNotice(calls: List<CallDetail>, publicNotice: Notificat
             else -> R.string.media_dial
         }
         val q = call.quality
+        val video = when {
+            call.videoState == VideoProfile.STATE_BIDIRECTIONAL -> R.string.media_video_both
+            call.videoState == VideoProfile.STATE_TX_ENABLED -> R.string.media_video_send
+            call.videoState == VideoProfile.STATE_RX_ENABLED -> R.string.media_video_receive
+            call.videoDowngraded -> R.string.media_video_audio_only
+            else -> null
+        }
         return listOfNotNull(
-            getString(state), q?.codec,
+            getString(state), video?.let { getString(it) }, q?.codec,
             q?.sampleRateHz?.let { getString(R.string.media_rate, it / 1000) },
             if (call.srtp) "SRTP" else null,
         ).joinToString(" · ")
