@@ -1,0 +1,105 @@
+diff -r a/include/re_sa.h b/include/re_sa.h
+--- a/include/re_sa.h	2026-12-18 12:17:09.841360700 +0800
++++ b/include/re_sa.h	2026-12-18 12:17:21.694410900 +0800
+@@ -56,6 +56,7 @@
+ uint32_t sa_in(const struct sa *sa);
+ void     sa_in6(const struct sa *sa, uint8_t *addr);
+ int      sa_addrinfo(const char *addr, struct sa *sa);
++int      sa_addrinfo_af(const char *addr, int af, struct sa *sa);
+ 
+ int      sa_ntop(const struct sa *sa, char *buf, int size);
+ int      sa_pton(const char *addr, struct sa *sa);
+diff -r a/src/sa/sa.c b/src/sa/sa.c
+--- a/src/sa/sa.c	2026-12-18 12:17:09.844386700 +0800
++++ b/src/sa/sa.c	2026-12-18 12:17:21.702457200 +0800
+@@ -84,6 +84,48 @@
+ 
+ 
+ /**
++ * Resolve an address for a known address family
++ *
++ * Unlike sa_addrinfo(), this accepts host names.
++ *
++ * @param addr Host name or address string
++ * @param af   Address family (AF_INET or AF_INET6)
++ * @param sa   Returned socket address
++ *
++ * @return 0 if success, otherwise errorcode
++ */
++int sa_addrinfo_af(const char *addr, int af, struct sa *sa)
++{
++	struct addrinfo *res, *res0 = NULL;
++	struct addrinfo hints;
++	int err = EADDRNOTAVAIL;
++
++	if (!addr || !sa)
++		return EINVAL;
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = af;
++	hints.ai_socktype = SOCK_DGRAM;
++	hints.ai_flags  = AI_ADDRCONFIG;
++
++	if (getaddrinfo(addr, NULL, &hints, &res0))
++		return EADDRNOTAVAIL;
++
++	for (res = res0; res; res = res->ai_next) {
++		if (af != AF_UNSPEC && res->ai_family != af)
++			continue;
++		if (!sa_set_sa(sa, res->ai_addr)) {
++			err = 0;
++			break;
++		}
++	}
++
++	freeaddrinfo(res0);
++	return err;
++}
++
++
++/**
+  * Convert character string to a network address structure
+  *
+  * @param addr IP address string
+diff -r a/src/sdp/msg.c b/src/sdp/msg.c
+--- a/src/sdp/msg.c	2026-12-18 12:17:09.844386700 +0800
++++ b/src/sdp/msg.c	2026-12-18 12:17:12.590994400 +0800
+@@ -3,6 +3,7 @@
+  *
+  * Copyright (C) 2010 Creytiv.com
+  */
++#include <string.h>
+ #include <re_types.h>
+ #include <re_fmt.h>
+ #include <re_mem.h>
+@@ -155,12 +156,29 @@
+ static int conn_decode(struct sa *sa, const struct pl *pl)
+ {
+ 	struct pl v;
++	char host[256];
++	uint16_t port = sa_port(sa);
++	int af = AF_INET;
+ 
+ 	if (re_regex(pl->p, pl->l, "IN IP[46]1 [^ ]+", NULL, &v))
+ 		return EBADMSG;
+ 
+-	(void)sa_set(sa, &v, sa_port(sa));
++	if (sa_set(sa, &v, port) == 0)
++		return 0;
+ 
++	if (pl->l >= 6 && !pl_strncmp(pl, "IN IP6", 6))
++		af = AF_INET6;
++
++	if (!v.l || v.l >= sizeof(host))
++		return 0;
++	memcpy(host, v.p, v.l);
++	host[v.l] = '\0';
++
++	if (!sa_addrinfo_af(host, af, sa)) {
++		sa_set_port(sa, port);
++		return 0;
++	}
++
+ 	return 0;
+ }
+ 

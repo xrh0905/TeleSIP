@@ -34,7 +34,16 @@ if ($ref) {
 $asset = 'release/TeleSIP.apk'
 $title = "TeleSIP $tag"
 if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
-$changes = if ($tag -ceq 'v0.2.0') {
+$changes = if ($tag -ceq 'v0.2.1') {
+    @"
+### 媒体兼容性修复
+
+- 修复 SIP 服务器在 SDP 中使用域名填写媒体连接地址时（例如 FreeSWITCH 的 `ext-rtp-ip` 为域名），接通后无法建立 RTP、听不到声音的问题。客户端现在按地址族解析 SDP 连接地址域名。
+- 服务端要求强制 SRTP 时，请在账户“音频与安全”中将媒体加密设为“强制使用 SRTP”；仅在服务端允许可选 SRTP 时才使用“无”或“优先使用 SRTP”。
+
+可从 v0.1.0 至 v0.2.0 正式版直接覆盖升级。无需清除数据或重新填写账户。
+"@
+} elseif ($tag -ceq 'v0.2.0') {
     @"
 ### 视频通话
 
