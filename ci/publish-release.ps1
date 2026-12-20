@@ -34,7 +34,16 @@ if ($ref) {
 $asset = 'release/TeleSIP.apk'
 $title = "TeleSIP $tag"
 if ($tag.Contains('-')) { $options += '--prerelease', '--latest=false' }
-$changes = if ($tag -ceq 'v0.2.1') {
+$changes = if ($tag -ceq 'v0.2.2') {
+    @"
+### 来电兼容性修复
+
+- 修复 SIP 服务器信令使用 IPv6、而 SDP 媒体连接地址为 IPv4 域名时，来电被错误拒绝并返回 `488 Not Acceptable Here`、直接转入语音信箱的问题。现在来电可正常振铃、显示主叫名称并接听。
+- 新增 baresip 补丁，在呼叫分配阶段解析 SDP Connection 中的域名，按 SDP 声明的地址族选择本机媒体地址；修复 0.2.1 仅处理 SDP 解码、遗漏呼叫分配前置解析的问题。
+
+可从 v0.1.0 至 v0.2.1 正式版直接覆盖升级。无需清除数据或重新填写账户。
+"@
+} elseif ($tag -ceq 'v0.2.1') {
     @"
 ### 媒体兼容性修复
 

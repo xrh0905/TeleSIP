@@ -1,0 +1,27 @@
+diff --git a/src/ua.c b/src/ua.c
+--- a/src/ua.c
++++ b/src/ua.c
+@@ -671,9 +671,20 @@ static int sdp_connection(const struct mbuf *mb, int *af, struct sa *sa)
+ 	if (err)
+ 		goto out;
+ 
+-	err = sa_set(sa, &pl2, pl_u32(&pl1));
+-	if (sa_af(sa) == AF_INET6 && sa_is_linklocal(sa))
+-		err |= net_set_dst_scopeid(net, sa);
++	uint16_t port = pl_u32(&pl1);
++	err = sa_set(sa, &pl2, port);
++	if (err) {
++		char host[256];
++		if (pl2.l >= sizeof(host))
++			goto out;
++		memcpy(host, pl2.p, pl2.l);
++		host[pl2.l] = '\0';
++		err = sa_addrinfo_af(host, *af, sa);
++		if (!err)
++			sa_set_port(sa, port);
++	}
++	if (!err && sa_af(sa) == AF_INET6 && sa_is_linklocal(sa))
++		err = net_set_dst_scopeid(net, sa);
+ 
+ out:
+ 	if (!err && !sa_isset(sa, SA_ADDR))
